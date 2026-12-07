@@ -1,0 +1,28 @@
+# personal / runtime data — never commit
+data/
+profiles/
+runtime/
+models/
+config.json
+presets.json
+*.lnk
+
+# heavy binaries — obtain from official distribution
+engine/
+python/
+
+# caches
+__pycache__/
+*.pyc
+.updates/
+.s/
+*.log
+
+# release artifacts live in GitHub Releases, not in git
+*.zip
+
+# os / editor
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
