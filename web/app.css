@@ -347,6 +347,15 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 }
 .field input:focus, .field select:focus { outline: none; border-color: #2a6f66; }
 .field .hint, .hint { font-size: 11.5px; color: #61707f; margin: 2px 0 0; }
+.field .flagline {
+  display: block;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+  color: #61707f;
+  margin: -3px 0 0;
+  word-break: break-all;
+}
+html[data-theme="light"] .field .flagline { color: #7c8b9a; }
 .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .preset {
   background: #131d26;
@@ -359,6 +368,7 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 .preset:hover { color: var(--accent); border-color: #1d4a45; }
 .check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #b6c6d5; margin: 7px 0; cursor: pointer; }
 .check input { accent-color: var(--accent); width: 14px; height: 14px; }
+
 .row { display: flex; align-items: center; }
 .gap { gap: 10px; }
 .wrap { flex-wrap: wrap; }

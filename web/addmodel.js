@@ -17,7 +17,7 @@
     panel.innerHTML = `
       <div class="panel-title">添加模型</div>
       <div class="am-row">
-        <input id="amDir" type="text" readonly placeholder="点“选择目录…”挑模型根目录，例如 D:\Models">
+        <input id="amDir" type="text" readonly placeholder="点“选择目录…”挑模型根目录，例如 D:\AI\Models">
         <button class="ghost" id="amPick">选择目录…</button>
         <button class="ghost" id="amScan">扫描</button>
         <button class="ghost" id="amCancel" style="display:none">取消</button>
@@ -35,6 +35,9 @@
 
     const $ = (id) => panel.querySelector('#' + id);
     let cand = null, job = null;
+
+    // esc() comes from app.js (loaded first); directory names and server error strings
+    // are untrusted and always go through it before innerHTML.
 
     function setMsg(text, cls) {
       const m = $('amMsg');
@@ -84,9 +87,9 @@
                    : c.can_prepare ? '分片 gguf · 可在包内准备'
                    : c.needs_prepare ? '分片 gguf · 要先 prepare'
                    : c.ggufs.length + ' 个 gguf';
-        el.innerHTML = '<div><b>' + c.name + '</b><br><small>' + c.path + '</small></div>' +
-                       '<div style="text-align:right"><b>' + (c.size_capped ? '≥ ' : '') + c.size_gb +
-                       ' GB</b><br><small>' + kind + '</small>' +
+        el.innerHTML = '<div><b>' + esc(c.name) + '</b><br><small>' + esc(c.path) + '</small></div>' +
+                       '<div style="text-align:right"><b>' + (c.size_capped ? '≥ ' : '') + esc(c.size_gb) +
+                       ' GB</b><br><small>' + esc(kind) + '</small>' +
                        (c.can_prepare ? '<br><button class="ghost am-prep" style="margin-top:6px">准备模型（约 25 GB）</button>' : '') +
                        '</div>';
         const prepBtn = el.querySelector('.am-prep');
@@ -110,13 +113,18 @@
       });
     }
 
-    let prepJob = null;
+    let prepJob = null, prepBtn = null;
     async function prepare(c, btn) {
-      if (prepJob) {                       // 再点一次 = 取消
+      if (prepJob) {
+        if (btn !== prepBtn) {             // 只有正在跑的那个按钮能取消；点别的候选不误杀任务
+          setMsg('已有一个准备任务在跑，先点它那张卡上的「取消准备」。', 'warn');
+          return;
+        }
         try { await post('/api/setup/prepare/cancel', { job: prepJob }); } catch (e) {}
         setMsg('已取消，正在收尾…');
         return;
       }
+      prepBtn = btn;
       btn.textContent = '取消准备';
       setMsg('准备中… 启动任务');
       try {
@@ -133,6 +141,7 @@
             setMsg('准备中 · ' + s.step + ' · ' + s.elapsed + 's\n' + (s.lines || []).slice(-2).join('\n'));
             continue;
           }
+          if (s.cancelled) { setMsg('已取消。'); break; }
           if (s.error) { setMsg('准备失败：' + s.error, 'warn'); break; }
           setMsg('准备完成（' + s.elapsed + 's），产物在包内 data\\prepared\\。正在重扫…', 'ok');
           prepJob = null;
@@ -143,6 +152,7 @@
         setMsg('准备出错：' + e, 'warn');
       } finally {
         prepJob = null;
+        if (btn === prepBtn) prepBtn = null;
         btn.textContent = '准备模型（约 25 GB）';
       }
     }
@@ -211,17 +221,17 @@
           port: 8080,
           gpus: gpus,
         });
-        if (!j.ok) { $('amMakeMsg').innerHTML = '<span class="warn">' + (j.error || '失败') + '</span>'; btn.disabled = false; return; }
+        if (!j.ok) { $('amMakeMsg').innerHTML = '<span class="warn">' + esc(j.error || '失败') + '</span>'; btn.disabled = false; return; }
         const ad = j.adapt || {};
         const bits = [];
         if (ad.tokenizer_src) bits.push('tokenizer ' + ad.tokenizer_src);
         if (ad.shape) bits.push('专家表 ' + ad.shape[0] + '×' + ad.shape[1]);
         (ad.warnings || []).forEach(w => bits.push('注意：' + w));
-        $('amMakeMsg').innerHTML = '<span class="ok">已添加 ' + j.profile +
-          (bits.length ? '（' + bits.join('；') + '）' : '') + '，正在刷新…</span>';
+        $('amMakeMsg').innerHTML = '<span class="ok">已添加 ' + esc(j.profile) +
+          (bits.length ? '（' + esc(bits.join('；')) + '）' : '') + '，正在刷新…</span>';
         setTimeout(() => location.reload(), 800);
       } catch (e) {
-        $('amMakeMsg').innerHTML = '<span class="warn">出错：' + e + '</span>';
+        $('amMakeMsg').innerHTML = '<span class="warn">出错：' + esc(e) + '</span>';
         btn.disabled = false;
       }
     }
@@ -249,7 +259,6 @@
     if (poll) { clearInterval(poll); poll = null; }
   }
   function mb(n) { return Math.max(1, Math.round((n || 0) / 1e6)) + ' MB'; }
-  function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
 
   async function check() {
     $('umBody').innerHTML = '<div class="um-row"><span class="k">更新源</span><span class="v" id="umWait">正在读签名 feed…</span></div>';

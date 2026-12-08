@@ -2,6 +2,12 @@
 
 const $ = (s) => document.querySelector(s);
 
+// 所有进 innerHTML 的动态值（模型名/备注/标签/预设名/服务端错误串等）一律过这道转义，
+// 含引号，属性插值也安全。目录名、档案字段都可能带 <img onerror=…>。
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 // 布局走自然视口（100vw/100vh）：窗口可自由拉伸，CSS 随视口重排；
 // WebView2 按系统缩放原生光栅化，任意 dpr 下都清晰，不再注入固定 CSS 盒。
 const LS = {
@@ -73,23 +79,13 @@ function gpusOf(id) {
 function setGpus(id, list) { store.set('strata.gpus.' + id, list); }
 function portOf(id) {
   const p = profileById(id);
-  return store.get('strata.port.' + id, (p && p.template_port) || (p && p.port) || 8080);
+  return store.get('strata.port.' + id, (p && p.port) || 8080);
 }
 
 /* ---------------- bootstrap ---------------- */
 async function boot() {
   bindUI();
   applyTheme(currentTheme(), false);
-  const r = document.body.getBoundingClientRect();
-  const pn = document.querySelector('#page-model .panel');
-  const pr = pn ? pn.getBoundingClientRect() : null;
-  fetch('/api/client?w=' + window.innerWidth + '&h=' + window.innerHeight +
-        '&dpr=' + (window.devicePixelRatio || 1) +
-        '&cw=' + document.documentElement.clientWidth +
-        '&sw=' + document.documentElement.scrollWidth +
-        '&vw=' + (window.visualViewport ? window.visualViewport.width : 0) +
-        '&body=' + Math.round(r.width) + 'x' + Math.round(r.height) +
-        '&panel=' + (pr ? Math.round(pr.left) + ',' + Math.round(pr.right) : '-')).catch(() => {});
   await refreshState(true);
   startPolling();
   const h = (location.hash || '').replace('#', '');
@@ -207,11 +203,11 @@ function renderModels() {
     el.className = 'model-card' + (p.id === selected ? ' sel' : '');
     el.innerHTML = `
       <div class="mc-main">
-        <div class="mc-top"><div class="mc-name">${p.name}</div><div class="mc-quant">${p.quant || ''}</div></div>
-        <div class="mc-note">${p.note || ''}</div>
-        <div class="mc-tags">${(p.tags || []).map(t => `<span class="tag">${t}</span>`).join('')}</div>
+        <div class="mc-top"><div class="mc-name">${esc(p.name)}</div><div class="mc-quant">${esc(p.quant || '')}</div></div>
+        <div class="mc-note">${esc(p.note || '')}</div>
+        <div class="mc-tags">${(p.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>
       </div>
-      <div class="mc-size">${p.size_gb ? p.size_gb + ' GB' : ''}</div>
+      <div class="mc-size">${p.size_gb ? esc(p.size_gb) + ' GB' : ''}</div>
       <button class="am-del" title="删除这个模型档案（profile 文件 + tokenizer 缓存）">×</button>`;
     el.onclick = () => {
       selected = p.id;
@@ -255,31 +251,7 @@ function gpuName(i) {
   return g ? g.name : ('GPU ' + i);
 }
 
-function renderGpuPresets() {
-  const box = $('#gpuPresets');
-  if (!box) return;                      /* gpuPresetGuard：芯片那一行已经删掉 */
-  box.innerHTML = '';
-  const presets = [
-    { label: '三卡全用 [1,2,0]', list: [1, 2, 0] },
-    { label: '双卡 5070 Ti [2,0]', list: [2, 0] },
-    { label: '单卡 x16 5070 Ti [0]', list: [0] },
-    { label: '单卡 4070 Ti SUPER [1]', list: [1] },
-  ];
-  presets.forEach(p => {
-    const b = document.createElement('button');
-    b.className = 'mini';
-    b.textContent = p.label;
-    b.onclick = () => { setGpus(selected, p.list.slice()); renderGpus(); renderPresets(); renderStatus(); };
-    box.appendChild(b);
-  });
-  const note = document.createElement('span');
-  note.className = 'tiny';
-  note.textContent = '顺序 = CUDA 顺序，最后一张吃 head 层';
-  box.appendChild(note);
-}
-
 function renderGpus() {
-  renderGpuPresets();
   const list = gpusOf(selected);
   const box = $('#gpuList');
   box.innerHTML = '';
@@ -296,7 +268,7 @@ function renderGpus() {
     el.innerHTML = `
       <div class="order">${on ? (pos + 1) : '–'}</div>
       <div class="gpu-main">
-        <div class="gpu-name">${g.name}<span>GPU ${g.index} · PCIe x${g.link_width}</span>
+        <div class="gpu-name">${esc(g.name)}<span>GPU ${g.index} · PCIe x${esc(g.link_width)}</span>
           ${on && pos === list.length - 1 && list.length > 1 ? '<span class="role-hint">head</span>' : ''}</div>
         <div class="gpu-bars">
           <div class="bar"><i style="width:${pct}%"></i></div>
@@ -354,7 +326,7 @@ function renderParams() {
   Object.keys(groups).forEach(gname => {
     const panel = document.createElement('div');
     panel.className = 'panel';
-    panel.innerHTML = `<div class="panel-title">${gname}</div><div class="grid2"></div>`;
+    panel.innerHTML = `<div class="panel-title">${esc(gname)}</div><div class="grid2"></div>`;
     const grid = panel.querySelector('.grid2');
     groups[gname].forEach(k => {
       const v = (k.key in saved) ? saved[k.key] : k.value;
@@ -383,7 +355,19 @@ function renderParams() {
                   : input.value;
         setKnob(p.id, k.key, isNaN(val) ? null : val); renderPresets();
       };
-      f.innerHTML = `<span>${k.label}</span>`;
+      // 形如「专家缓存按层分槽 (--expert-cache-per-layer)」的标签：括起来的引擎参数单独一行，
+      // 不跟中文名挤在一起折行
+      const lm = /^(.*?)\s*\((--[\w-]+)\)\s*$/.exec(k.label || "");
+      const title = document.createElement('span');
+      title.textContent = lm ? lm[1] : k.label;
+      let flag = null;
+      if (lm) {
+        flag = document.createElement('code');
+        flag.className = 'flagline';
+        flag.textContent = lm[2];
+      }
+      f.appendChild(title);
+      if (flag) f.appendChild(flag);
       f.appendChild(input);
       if (k.hint) {
         const h = document.createElement('p');
@@ -446,7 +430,7 @@ function renderParams() {
                               : '未生成（非 MoE 或读不到形状）']);
     (ad.warnings || []).forEach(w => rows.push(['注意', w]));
   } else {
-    rows.push(['状态', '这份档案建于适配功能之前；点「重新适配」补 tokenizer 与专家表']);
+    rows.push(['状态', '这份档案没有适配记录；点「重新适配」补 tokenizer 与专家表']);
   }
   rows.forEach(r => {
     const d = document.createElement('p');
@@ -549,15 +533,15 @@ function renderPresets() {
     if ((pr.gpus || []).length > 1) tags.push('分片 ' + (pr.layer_split || 'auto'));
     if (pr.saved_at) tags.push(pr.saved_at);
     el.innerHTML = `
-      <div class="mc-top"><div class="mc-name">${pr.name}</div></div>
+      <div class="mc-top"><div class="mc-name">${esc(pr.name)}</div></div>
       ${on ? '<span class="on-badge">当前</span>' : ''}
-      <div class="mc-note">${presetSummary(pr)}</div>
-      <div class="mc-tags">${tags.map(t => `<span class="tag">${t}</span>`).join('')}</div>
-      ${pr.note ? `<div class="mc-note" style="margin-top:8px">${pr.note}</div>` : ''}
+      <div class="mc-note">${esc(presetSummary(pr))}</div>
+      <div class="mc-tags">${tags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+      ${pr.note ? `<div class="mc-note" style="margin-top:8px">${esc(pr.note)}</div>` : ''}
       <div class="pc-actions">
-        <button class="primary mini" data-run="${pr.id}">启动</button>
-        <button class="mini" data-apply="${pr.id}"${on ? ' disabled' : ''}>${on ? '已应用' : '应用'}</button>
-        <button class="mini" data-del="${pr.id}">删除</button>
+        <button class="primary mini" data-run="${esc(pr.id)}">启动</button>
+        <button class="mini" data-apply="${esc(pr.id)}"${on ? ' disabled' : ''}>${on ? '已应用' : '应用'}</button>
+        <button class="mini" data-del="${esc(pr.id)}">删除</button>
       </div>`;
     wrap.appendChild(el);
   });
@@ -725,12 +709,7 @@ function bindUI() {
   $('#btnOpenFrame').onclick = () => {
     if (framePort) window.open('http://localhost:' + framePort + '/#monitor', '_blank');
   };
-  $('#btnUpdate').onclick = async () => {
-    try {
-      await api('/api/update', { method: 'POST', body: '{}' });
-      switchPage('log');
-    } catch (e) { alert(e.message); }
-  };
+  // 「检查更新」按钮由 addmodel.js 绑定（打开更新弹窗）；这里不再重复绑定
   $('#btnSavePreset').onclick = savePreset;
 }
 

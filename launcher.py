@@ -5,11 +5,12 @@
 Pages: model, GPU selection, parameters, log, and the Strata web UI itself
 (embedded as an iframe sub-page).
 
-Standard library only. Serves on http://localhost:9099.
+Standard library only. Serves on http://127.0.0.1:9100.
 """
 
 import copy
 import atexit
+import base64
 import json
 import os
 import re
@@ -56,21 +57,59 @@ ENGINE_DIR = os.path.join(BASE, "engine")         # strata.exe 所在
 PYTHON = os.path.join(BASE, "python", "python.exe")
 SERVER = os.path.join(ENGINE_HOST, "serve", "server.py")
 STRATA = BASE
-MODELS = CFG.get("models_dir") or os.path.join(BASE, "models")
-EXPERT_PROFILE = CFG.get("expert_profile") or os.path.join(BASE, "data", "expert-profile.bin")
+def pkg_rel(p):
+    """包内绝对路径 → 相对 BASE（档案/配置存相对，整包搬走不失效）；包外保持绝对。"""
+    if not isinstance(p, str) or not p or not os.path.isabs(p):
+        return p
+    try:
+        r = os.path.relpath(p, BASE)
+    except ValueError:                      # 跨盘符
+        return p
+    return p if r.startswith("..") else r
+
+
+def pkg_abs(p):
+    """相对路径 → 包根；绝对路径已失效时按包内子目录锚点试着搬回当前包根。"""
+    if not isinstance(p, str) or not p:
+        return p
+    if not os.path.isabs(p):
+        return os.path.join(BASE, p)
+    if os.path.exists(p):
+        return p
+    low = p.replace("/", "\\").lower()
+    if not low.endswith("\\"):
+        low += "\\"          # 路径本身是目录（如 ...\engine_host）时也能命中锚点
+    for anchor in ("\\engine_host\\", "\\engine\\", "\\data\\", "\\runtime\\", "\\profiles\\", "\\python\\"):
+        for pos in (low.find(anchor), low.rfind(anchor)):
+            if pos >= 0:
+                cand = os.path.join(BASE, p[pos + 1:])
+                if os.path.exists(cand):
+                    return cand
+    return p
+
+
+MODELS = pkg_abs(CFG.get("models_dir") or os.path.join(BASE, "models"))
+EXPERT_PROFILE = pkg_abs(CFG.get("expert_profile") or os.path.join(BASE, "data", "expert-profile.bin"))
 PRESETS = os.path.join(BASE, "presets.json")
 
 PORT = int(os.environ.get("STRATA_LAUNCHER_PORT", "9100"))
+# 只发 127.0.0.1：server 绑的是 IPv4，而 localhost 在 Windows 上常常先解析到 ::1，
+# 浏览器拿到 refused 就报“无法访问”。
+URL = "http://127.0.0.1:%d/" % PORT
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}   # 只服务本机页面（挡 DNS-rebinding）
+PID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")      # 档案 id 白名单（挡路径穿越）
 WIN_W, WIN_H = 1920, 1680   # pixel caps; initial frame fits the work area, then user-resizable
 NO_WINDOW = 0x08000000
-RUN_LOG = os.path.join(RUNTIME, "current.log")
+RUN_LOG = os.path.join(RUNTIME, "current.log")       # 引擎输出流：界面日志面板读它，每次启动模型清空
+LAUNCH_LOG = os.path.join(RUNTIME, "launcher.log")   # 启动器自身诊断：只追加，不随模型启动被清掉
+SRV = None                                           # 本进程绑定的 UI server；建窗失败后 browser() 靠它续命
 
 os.makedirs(RUNTIME, exist_ok=True)
 
 
 def log(msg):
     line = time.strftime("[%H:%M:%S] ") + msg
-    with open(RUN_LOG, "a", encoding="utf-8", errors="replace") as f:
+    with open(LAUNCH_LOG, "a", encoding="utf-8", errors="replace") as f:
         f.write(line + "\n")
 
 
@@ -100,6 +139,49 @@ def gpu_list():
         return []
 
 
+def _rebase_arg(a):
+    """args 里的路径元素：相对 → 包根；绝对但失效 → 锚点重定位。非路径值原样。"""
+    if not isinstance(a, str) or a.startswith("--"):
+        return a
+    if os.path.isabs(a):
+        return pkg_abs(a)
+    if ("\\" in a or "/" in a) and os.path.exists(os.path.join(BASE, a)):
+        return os.path.join(BASE, a)
+    return a
+
+
+def _rebase_profile(prof):
+    """读档案时把相对路径解析回当前包根（便携包换位置后依然能启动）。"""
+    tmpl = prof.get("template") or {}
+    for key in ("exe", "cwd", "tokenizer", "log", "own_gguf_dir", "qwen4_mtp"):
+        if tmpl.get(key):
+            tmpl[key] = pkg_abs(tmpl[key])
+    if isinstance(tmpl.get("args"), list):
+        tmpl["args"] = [_rebase_arg(a) for a in tmpl["args"]]
+    vis = tmpl.get("vision")
+    if isinstance(vis, dict):
+        for key in ("exe", "mmproj", "model"):
+            if vis.get(key):
+                vis[key] = pkg_abs(vis[key])
+    return prof
+
+
+def _portable_template(tmpl):
+    """写档案前：包内路径一律转相对，随包迁移；包外（模型目录）保持绝对。"""
+    for key in ("exe", "cwd", "tokenizer", "log", "own_gguf_dir", "qwen4_mtp"):
+        if tmpl.get(key):
+            tmpl[key] = pkg_rel(tmpl[key])
+    if isinstance(tmpl.get("args"), list):
+        tmpl["args"] = [pkg_rel(a) if isinstance(a, str) and not a.startswith("--") else a
+                        for a in tmpl["args"]]
+    vis = tmpl.get("vision")
+    if isinstance(vis, dict):
+        for key in ("exe", "mmproj", "model"):
+            if vis.get(key):
+                vis[key] = pkg_rel(vis[key])
+    return tmpl
+
+
 def load_profiles():
     profiles = []
     if not os.path.isdir(PROFILES):
@@ -109,58 +191,17 @@ def load_profiles():
             continue
         try:
             with open(os.path.join(PROFILES, name), encoding="utf-8") as f:
-                profiles.append(json.load(f))
+                profiles.append(_rebase_profile(json.load(f)))
         except Exception as exc:
             log("bad profile %s: %r" % (name, exc))
     return profiles
 
 
-QWEN_KNOBS = {
-    "max_context": 262144, "kv": "int8", "prefill": 4096,
-    "conversation_cache_mib": 8192, "vram_reserve_mib": 512,
-    "resident_budget_gib": 8, "ram_keep_gib": 40, "spec": 2,
-}
-
-BUILTIN_PRESETS = [
-    {
-        "id": "qwen4-dual-256k",
-        "name": "Qwen4 双卡 256K",
-        "profile_id": "qwen4-35b-a3b",
-        "gpus": [2, 0],
-        "port": 8080,
-        "layer_split": "auto",
-        "knobs": dict(QWEN_KNOBS),
-        "note": "原 qwen4-35b-5070ti双卡-256k.bat：两张 5070 Ti 按 [2,0] 分片",
-    },
-    {
-        "id": "qwen4-4070tis-256k",
-        "name": "Qwen4 4070Ti 单卡 256K",
-        "profile_id": "qwen4-35b-a3b",
-        "gpus": [1],
-        "port": 8081,
-        "layer_split": "",
-        "knobs": dict(QWEN_KNOBS),
-        "note": "原 qwen4-35b-4070TiSuper-256K.bat：单张 4070 Ti SUPER，不分片",
-    },
-    {
-        "id": "inkling-4070tis-256k",
-        "name": "Inkling-2-Mini 4070Ti 单卡 256K",
-        "profile_id": "inkling-2-mini-sq-10",
-        "gpus": [1],
-        "port": 8082,
-        "layer_split": "",
-        "knobs": {"max_context": 262144, "kv": "fp8", "vram_experts_gb": 8.6,
-                  "ram_experts_gb": 0, "drafting": "dflash2", "parallel": 1},
-        "note": "原 inkling-2-mini-SQ10-4070TiSuper-256K.bat：DFlash 2 打开",
-    },
-]
-
-
 def load_presets():
-    """Saved presets; the three .bat configurations are seeded on first run."""
+    """Saved presets; empty until the user saves one."""
     if not os.path.exists(PRESETS):
-        save_presets(BUILTIN_PRESETS)
-        return copy.deepcopy(BUILTIN_PRESETS)
+        save_presets([])
+        return []
     try:
         with open(PRESETS, encoding="utf-8") as f:
             data = json.load(f)
@@ -202,10 +243,6 @@ def build_config(profile, gpus, knobs, layer_split, port):
             continue
         flag = knob["flag"]
         args = strip_flag(args, flag)
-        if knob.get("kind") == "switch":
-            if value:
-                args.append(flag)
-            continue
         if value is None or value == "":
             continue
         args += [flag, str(value)]
@@ -231,6 +268,28 @@ def http_ok(port, path="/health", timeout=1.5):
         with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=timeout) as r:
             return r.status == 200
     except Exception:
+        return False
+
+
+def health_model(port, timeout=1.5):
+    """端口上服务自报的模型名（/health 的 model 字段）；拿不到返回 None。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=timeout) as r:
+            if r.status != 200:
+                return None
+            return (json.loads(r.read().decode("utf-8", "replace")) or {}).get("model")
+    except Exception:
+        return None
+
+
+def _loopback_origin(value):
+    """Origin/Referer 必须指向本启动器（回环名 + 本端口）；rebinding 的域名过不了。"""
+    try:
+        u = urlparse(value)
+        return (u.scheme in ("http", "https")
+                and (u.hostname or "").lower() in LOOPBACK_HOSTS
+                and (u.port or PORT) == PORT)
+    except ValueError:
         return False
 
 
@@ -312,8 +371,14 @@ def adopt_running():
     if not lm:
         return False
     for prof in load_profiles():
-        port = int((prof.get("template") or {}).get("port") or 0)
-        if not port or port not in lm or not http_ok(port, timeout=0.5):
+        tmpl = prof.get("template") or {}
+        port = int(tmpl.get("port") or 0)
+        if not port or port not in lm:
+            continue
+        # 只接管确认是这份档案的服务：/health 自报模型名必须对得上，
+        # 别的模型（或别的程序）占着同端口时宁可不管，也不贴错标签。
+        want = tmpl.get("model_name") or prof.get("id")
+        if health_model(port, timeout=1.0) != want:
             continue
         pid = lm[port]
         with S.lock:
@@ -360,12 +425,15 @@ def start_flow(cfg, cfg_path, check_update, port):
         S.message = "加载模型"
 
     out = open(RUN_LOG, "a", encoding="utf-8", errors="replace")
-    proc = subprocess.Popen(
-        [PYTHON, "-m", "serve.server", "--engine", "strata", "--config", cfg_path, "--port", str(port)],
-        cwd=cfg.get("cwd", ENGINE_HOST),
-        env=dict(os.environ, LOCALAPPDATA=os.path.join(BASE, "data", "appdata")),
-        stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        creationflags=NO_WINDOW | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    try:
+        proc = subprocess.Popen(
+            [PYTHON, "-m", "serve.server", "--engine", "strata", "--config", cfg_path, "--port", str(port)],
+            cwd=cfg.get("cwd", ENGINE_HOST),
+            env=dict(os.environ, LOCALAPPDATA=os.path.join(BASE, "data", "appdata")),
+            stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    finally:
+        out.close()   # 子进程已拿到句柄副本；父进程这份不关，每次启动泄漏一个
 
     with S.lock:
         S.proc = proc
@@ -392,9 +460,25 @@ def start_flow(cfg, cfg_path, check_update, port):
             return
         time.sleep(2)
 
+    # 超时不能只改状态：进程还在后台吃显存加载，界面却显示"未运行"，再点启动会双开，
+    # 且 idle 状态下停止按钮够不着它。强杀整树并清空运行期字段。
+    log("start timed out after 900s; killing pid %s" % proc.pid)
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True, creationflags=NO_WINDOW, timeout=30)
+    except Exception as exc:
+        log("timeout kill failed: %r" % (exc,))
+    try:
+        proc.wait(timeout=10)
+    except Exception:
+        pass
     with S.lock:
-        S.message = "启动超时"
         S.state = "idle"
+        S.message = "启动超时（加载进程已终止）"
+        S.pid = None
+        S.proc = None
+        S.port = None
+        S.started_at = None
 
 
 def do_stop():
@@ -463,10 +547,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def guard(self, api=False):
+        """只服务本机启动器页面：Host 必须是回环名（挡 DNS-rebinding）；
+        API 请求再验 Origin/Referer，并拒绝表单类 Content-Type（挡跨站 CSRF）。"""
+        host = (self.headers.get("Host") or "").strip()
+        if host:
+            try:
+                u = urlparse("http://" + host)
+                hn, hp = (u.hostname or "").lower(), u.port
+            except ValueError:
+                hn, hp = "", None
+            if hn not in LOOPBACK_HOSTS or (hp is not None and hp != PORT):
+                return False
+        if api:
+            src = self.headers.get("Origin") or self.headers.get("Referer")
+            if src and not _loopback_origin(src):
+                return False
+            ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                return False
+        return True
+
     # ---------- routes ----------
     def do_GET(self):
         u = urlparse(self.path)
         p = u.path
+        if not self.guard(api=p.startswith("/api/")):
+            return self.send_json({"ok": False, "error": "拒绝访问：来源不是本机启动器"}, 403)
         if p in ("/", "/index.html"):
             # Stamp the saved theme into <html> so the very first paint is already right;
             # WebView2's localStorage cannot be trusted to survive a relaunch.
@@ -489,8 +596,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_file(os.path.join(WEB, "app.css"), "text/css; charset=utf-8")
         if p == "/app.js":
             return self.send_file(os.path.join(WEB, "app.js"), "application/javascript; charset=utf-8")
-        if p == "/addmodel.css":
-            return self.send_file(os.path.join(WEB, "addmodel.css"), "text/css; charset=utf-8")
         if p == "/addmodel.js":
             return self.send_file(os.path.join(WEB, "addmodel.js"), "application/javascript; charset=utf-8")
         if p == "/author.png":
@@ -533,12 +638,6 @@ class Handler(BaseHTTPRequestHandler):
                 "paths": {"strata": STRATA, "terminal": ENGINE_HOST, "config_dir": ENGINE_HOST,
                           "launcher": BASE, "engine": ENGINE_DIR, "models": MODELS},
             })
-        if p == "/api/client":
-            q = parse_qs(u.query)
-            log("page viewport: %sx%s dpr=%s clientW=%s scrollW=%s vv=%s body=%s panel=%s" % (
-                q.get("w", ["?"])[0], q.get("h", ["?"])[0], q.get("dpr", ["?"])[0],
-                q.get("cw", ["?"])[0], q.get("sw", ["?"])[0], q.get("vw", ["?"])[0], q.get("body", ["?"])[0], q.get("panel", ["?"])[0]))
-            return self.send_json({"ok": True})
         if p == "/api/theme":
             q = parse_qs(u.query)
             theme = ui_set_theme((q.get("t") or ["dark"])[0])
@@ -568,6 +667,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if not self.guard(api=True):
+            return self.send_json({"ok": False, "error": "拒绝访问：来源不是本机启动器"}, 403)
         u = urlparse(self.path)
         p = u.path
         if p == "/api/setup/scan":
@@ -630,27 +731,32 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/models/adapt":
             req = self.body()
             pid = str(req.get("id") or "").strip()
+            if not pid or not PID_RE.fullmatch(pid):
+                return self.send_json({"ok": False, "error": "档案 id 不合法"}, 400)
             ppath = os.path.join(PROFILES, pid + ".json")
-            if not pid or not os.path.isfile(ppath):
+            if not os.path.isfile(ppath):
                 return self.send_json({"ok": False, "error": "找不到档案：%s" % pid}, 404)
             with open(ppath, encoding="utf-8") as f:
                 prof = json.load(f)
             tmpl = prof.get("template") or {}
             args = list(tmpl.get("args") or [])
-            old = ""
-            for i, a in enumerate(args):
-                if a in ("--pack", "--native") and i + 1 < len(args):
-                    v = args[i + 1]
-                    old = os.path.dirname(v) if a == "--native" else os.path.dirname(v.rstrip("\\/"))
-                    break
+            # 模型目录以 own_gguf_dir 为准：Qwen4 档案的 --pack/--native 指向包内
+            # prepared 产物，dirname 不是模型目录，拿它当旧根会把产物路径改坏
+            old = (tmpl.get("own_gguf_dir") or "").strip()
+            if not old:
+                for i, a in enumerate(args):
+                    if a in ("--pack", "--native") and i + 1 < len(args):
+                        v = args[i + 1]
+                        old = os.path.dirname(v) if a == "--native" else os.path.dirname(v.rstrip("\\/"))
+                        break
             new = (req.get("path") or "").strip()
-            if new and os.path.isdir(new) and old and os.path.normcase(new) != os.path.normcase(old):
+            if new and os.path.isdir(new) and old and os.path.normcase(new) != os.path.normcase(pkg_abs(old)):
                 # 模型目录搬过家：args 里的旧根整体替换到新根
                 args = [a.replace(old, new) if isinstance(a, str) else a for a in args]
                 tmpl["args"] = args
                 log("adapt: %s model dir moved %s -> %s" % (pid, old, new))
                 old = new
-            pdir = new or old
+            pdir = new or pkg_abs(old)
             if not pdir or not os.path.isdir(pdir):
                 return self.send_json({"ok": False, "error": "模型目录不存在（搬走了？）：%s；可在请求里带 path 指定新位置" % (pdir or "未知")}, 400)
             with S.lock:
@@ -670,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     args += ["--expert-profile", rep["expert_profile"]]
             tmpl["args"] = args
-            prof["template"] = tmpl
+            prof["template"] = _portable_template(tmpl)
             prof["adapt"] = rep
             with open(ppath, "w", encoding="utf-8") as f:
                 json.dump(prof, f, ensure_ascii=False, indent=1)
@@ -680,8 +786,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/profile/delete":
             req = self.body()
             pid = str(req.get("id") or "").strip()
-            if not pid:
-                return self.send_json({"ok": False, "error": "缺少档案 id"}, 400)
+            if not pid or not PID_RE.fullmatch(pid):
+                return self.send_json({"ok": False, "error": "档案 id 不合法（只允许小写字母、数字、连字符）"}, 400)
             with S.lock:
                 busy = S.state != "idle" and S.profile_id == pid
                 now = S.state
@@ -721,15 +827,21 @@ class Handler(BaseHTTPRequestHandler):
             profile = next((x for x in load_profiles() if x.get("id") == pid_), None)
             if not profile:
                 return self.send_json({"ok": False, "error": "未知模型配置"}, 400)
-            gpus = [int(g) for g in (req.get("gpus") or profile.get("gpu_default") or [])]
+            try:
+                gpus = [int(g) for g in (req.get("gpus") or profile.get("gpu_default") or [])]
+                port = int(req.get("port") or profile["template"].get("port") or 8080)
+            except (TypeError, ValueError):
+                return self.send_json({"ok": False, "error": "显卡序号或端口不对"}, 400)
             if not gpus:
                 return self.send_json({"ok": False, "error": "至少选一张显卡"}, 400)
-            port = int(req.get("port") or profile["template"].get("port") or 8080)
             if port_busy(port):
-                # A server still holding the port after a launcher restart (or started from
-                # a .bat) is the same model answering /health: take it over instead of
-                # failing with "port occupied".
+                # 端口上已有服务：先验明正身（/health 自报模型名 == 这份档案），
+                # 是同一模型才接管；不是就拒绝，绝不把别的模型贴成本档案。
                 if http_ok(port):
+                    want = (profile.get("template") or {}).get("model_name") or profile["id"]
+                    live = health_model(port)
+                    if live != want:
+                        return self.send_json({"ok": False, "error": "端口 %d 上跑的是另一个模型（%s），不是 %s；先停掉它或换个端口" % (port, live or "身份不明", want)}, 409)
                     lpid = listening_pid(port)
                     with S.lock:
                         S.state = "running"
@@ -839,27 +951,12 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=upd_flow, daemon=True).start()
             return self.send_json({"ok": True})
 
-        if p == "/api/upd/status":
-            with UPD_LOCK:
-                return self.send_json({"ok": True, "state": UPD["state"], "percent": UPD["percent"],
-                                       "message": UPD["message"], "lines": UPD["lines"],
-                                       "result": UPD["result"], "summary": UPD["summary"],
-                                       "check": {"state": UPD_CHK["state"], "error": UPD_CHK["error"],
-                                                 "elapsed": int(time.time() - UPD_CHK["started"]) if UPD_CHK["started"] else 0},
-                                       "at": UPD["at"]})
-
         if p == "/api/stop":
             with S.lock:
                 running = S.state != "idle"
             if not running:
                 return self.send_json({"ok": True, "note": "本来就没有运行"})
             threading.Thread(target=do_stop, daemon=True).start()
-            return self.send_json({"ok": True})
-        if p == "/api/update":
-            with S.lock:
-                if S.state != "idle":
-                    return self.send_json({"ok": False, "error": "模型运行中，先停止再更新"}, 409)
-            threading.Thread(target=run_update, daemon=True).start()
             return self.send_json({"ok": True})
         if p == "/api/clear-log":
             with open(RUN_LOG, "w", encoding="utf-8"):
@@ -882,8 +979,11 @@ def _confirm(text, title="东岳游隼-Strata-快速启动器"):
         MB_YESNO, MB_ICONQUESTION, MB_TOPMOST = 0x04, 0x20, 0x40000
         return ctypes.windll.user32.MessageBoxW(
             None, text, title, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == 6
-    except Exception:
-        return True
+    except Exception as exc:
+        # Confirmation dialogs that can't be shown are treated as "not confirmed": better to keep the window open
+        # than to silently stop a running model by mistake.
+        log("confirm dialog failed (%r); treating as not confirmed" % (exc,))
+        return False
 
 
 def _work_area():
@@ -920,34 +1020,6 @@ def _work_area():
         return aw, ah, scale
     except Exception:
         return 1920, 1080, 1.0
-
-
-def _window_metrics(title, timeout=15):
-    """Client box in pixels and the window's own monitor scale, once the frame settles."""
-    import ctypes
-    from ctypes import wintypes
-    u = ctypes.windll.user32
-    deadline = time.time() + timeout
-    last, stable = None, 0
-    while time.time() < deadline:
-        hwnd = u.FindWindowW(None, title)
-        if hwnd:
-            r = wintypes.RECT()
-            u.GetClientRect(hwnd, ctypes.byref(r))
-            size = (r.right, r.bottom)
-            if size == last and size[0] > 700 and size[1] > 500:
-                stable += 1
-                if stable >= 3:
-                    try:
-                        dpi = int(u.GetDpiForWindow(hwnd))
-                    except Exception:
-                        dpi = 96
-                    return hwnd, size[0], size[1], (dpi / 96.0 if dpi else 1.0)
-            else:
-                stable = 0
-            last = size
-        time.sleep(0.15)
-    return None, 0, 0, 1.0
 
 
 def _set_titlebar_dark(dark):
@@ -1023,56 +1095,6 @@ def _decorate_window(title, icon_path):
                 pass
             return
         time.sleep(0.1)
-
-
-def _pin_geometry(title="东岳游隼-Strata-快速启动器", tries=40):
-    """Force the frame to exactly WIN_W x WIN_H physical pixels, centred, and keep it there.
-
-    pywebview takes x/y in DIPs, so with the 1.75 scale the window sometimes lands a few
-    hundred pixels off (and once drifted mid-session). Setting the rect ourselves in real
-    pixels is the only reliable way to honour "1920x1680, exactly here, don't touch it".
-    """
-    try:
-        import ctypes
-        from ctypes import wintypes
-        u = ctypes.windll.user32
-        SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x0004, 0x0010, 0x0020
-        hwnd = 0
-        for _ in range(tries):
-            hwnd = u.FindWindowW(None, title)
-            if hwnd:
-                break
-            time.sleep(0.1)
-        if not hwnd:
-            return False
-        r = wintypes.RECT()
-        u.GetWindowRect(hwnd, ctypes.byref(r))
-        # work on the monitor the window is actually on
-        MONITOR_DEFAULTTONEAREST = 2
-        mon = u.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-        info = ctypes.create_string_buffer(40 + 16 * 4)  # MONITORINFO is 40 bytes
-        ctypes.memset(info, 0, ctypes.sizeof(info))
-        ctypes.cast(info, ctypes.POINTER(ctypes.c_ulong))[0] = ctypes.sizeof(info)
-        if not u.GetMonitorInfoW(mon, info):
-            sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-            ml, mt = 0, 0
-        else:
-            # rcMonitor = LONG left, top, right, bottom at offset 4
-            vals = ctypes.cast(info, ctypes.POINTER(ctypes.c_long))
-            ml, mt, mr, mb = vals[1], vals[2], vals[3], vals[4]
-            sw, sh = mr - ml, mb - mt
-        x = ml + max(0, (sw - WIN_W) // 2)
-        y = mt + max(0, (sh - WIN_H) // 2)
-        u.SetWindowPos(hwnd, 0, x, y, WIN_W, WIN_H,
-                       SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
-        u.GetWindowRect(hwnd, ctypes.byref(r))
-        log("pin: %dx%d at (%d,%d) [screen %dx%d]" % (
-            r.right - r.left, r.bottom - r.top, r.left, r.top, sw, sh))
-        return True
-    except Exception as exc:
-        log("pin failed: %r" % (exc,))
-        return False
-
 
 
 SCAN_JOBS = {}           # 扫描任务表：id -> job，前端轮询进度用
@@ -1303,7 +1325,7 @@ def upd_cn_error(text):
     low = msg.lower()
     if "did not answer within" in low or "no internet" in low or "could not be reached" in low:
         return "连不上 github.com（超时）：检查网络或代理后点「重新检查」；已装的引擎不受影响。"
-    if "signature" in low or "key" in low and "trusted" in low:
+    if "signature" in low or ("key" in low and "trusted" in low):
         return "更新源的签名没通过（这条 feed 不是官方的，或本机的信任钥匙对不上），已拒绝。"
     if "older than the one already accepted" in low:
         return "更新源比你上次接受的那份还旧（像是被回放），已拒绝。"
@@ -1351,12 +1373,26 @@ def upd_words(final):
 
 
 def upd_flow():
+    watchdog = None
     try:
         cmd = upd_cmd("jsonl", ["--no-control", "--yes"])
         log("update: %s" % " ".join(cmd[2:]))
         p = subprocess.Popen(cmd, cwd=ENGINE_HOST, env=upd_env(), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                              creationflags=0x08000000)
+        # 网络挂起时 readline 会永久阻塞，状态卡死在"已经在更新了"。看门狗 30 分钟兜底强杀。
+        timed_out = []
+
+        def _watchdog():
+            if p.poll() is None:
+                timed_out.append(True)
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        watchdog = threading.Timer(1800, _watchdog)
+        watchdog.daemon = True
+        watchdog.start()
         final = None
         for raw in iter(p.stdout.readline, b""):
             line = raw.decode("utf-8", "replace").strip()
@@ -1371,6 +1407,7 @@ def upd_flow():
             else:
                 upd_event(ev)
         code = p.wait()
+        watchdog.cancel()
         UPD["percent"] = 100
         UPD["result"] = {"ok": code == 0, "code": code, "rows": upd_words(final)}
         if code == 0:
@@ -1378,7 +1415,8 @@ def upd_flow():
             UPD["message"] = "更新完成"
         else:
             UPD["state"] = "failed"
-            UPD["message"] = ("更新失败（退出码 %d），旧引擎没动" % code)
+            UPD["message"] = ("更新超时（30 分钟无进展），已终止；旧引擎没动" if timed_out
+                              else "更新失败（退出码 %d），旧引擎没动" % code)
         for row in UPD["result"]["rows"]:
             UPD["lines"] = (UPD["lines"] + [row])[-40:]
         try:
@@ -1387,6 +1425,8 @@ def upd_flow():
             pass
         log("update finished: exit=%d %s" % (code, " / ".join(UPD["result"]["rows"])))
     except Exception as exc:                                    # noqa: BLE001
+        if watchdog is not None:
+            watchdog.cancel()
         UPD["state"] = "failed"
         UPD["message"] = "更新失败：%s" % exc
         UPD["result"] = {"ok": False, "code": -1, "rows": [str(exc)]}
@@ -1675,7 +1715,7 @@ def prepare_start(pdir):
 
 def prepare_snapshot(job):
     return {"state": job["state"], "step": job["step"], "lines": job["lines"][-10:],
-            "error": job["error"], "out": job["out"],
+            "error": job["error"], "out": job["out"], "cancelled": bool(job.get("cancel")),
             "elapsed": round(time.time() - job["t0"], 1) if job["state"] == "running" else job["elapsed"]}
 
 
@@ -1712,7 +1752,7 @@ def pick_dir_powershell(initial):
         "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath };"
         "$f.Dispose()"
     ) % (initial.replace("'", "''"), initial.replace("'", "''"))
-    exe = (shutil_which("powershell")
+    exe = (shutil.which("powershell")
            or os.path.join(os.environ.get("SystemRoot", r"C:\\Windows"),
                            "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
     try:
@@ -1726,9 +1766,7 @@ def pick_dir_powershell(initial):
         return ""
 
 
-def shutil_which(name):
-    from shutil import which
-    return which(name)
+
 
 
 def shape_exe(shape, exe_name):
@@ -1855,6 +1893,8 @@ def make_qwen4_profile(req, pdir, prep, pair, pid, name, port, gpus):
             {"group": "解码", "key": "spec", "label": "MTP 投机层数 (--spec)",
              "flag": "--spec", "kind": "int", "value": 2,
              "hint": "0 关闭；2~3 通常最划算"},
+            {"group": "并发", "key": "parallel", "label": "并发请求数", "kind": "int", "value": 1, "target": "config",
+             "hint": "serve 自动翻成 --batch N（2~8）：多请求同批解码，每槽各占一份会话显存；1 = 关（现状）"},
         ],
         "template": {
             "exe": q4exe,
@@ -1877,6 +1917,7 @@ def make_qwen4_profile(req, pdir, prep, pair, pid, name, port, gpus):
             **({"vision": vision} if vision else {}),
         },
     }
+    _portable_template(prof["template"])
     os.makedirs(PROFILES, exist_ok=True)
     path = os.path.join(PROFILES, pid + ".json")
     with open(path, "w", encoding="utf-8") as f:
@@ -2003,6 +2044,12 @@ def adapt_model(pdir, pid, force=False):
     return rep
 
 
+def _profile_model_dir(prof):
+    """档案记录的模型目录（adapt.path 或 own_gguf_dir），用于判断撞名档案是否同一个模型。"""
+    p = (prof.get("adapt") or {}).get("path") or (prof.get("template") or {}).get("own_gguf_dir") or ""
+    return os.path.normcase(os.path.abspath(pkg_abs(p))) if p else ""
+
+
 def make_profile(req):
     """按模型目录的实际内容生成一份 profile（args 由文件布局推断，界面上可再改）。"""
     pdir = (req.get("path") or "").strip()
@@ -2012,9 +2059,31 @@ def make_profile(req):
     ggufs = [f for f in files if f.lower().endswith(".gguf")]
     name = (req.get("name") or os.path.basename(pdir)).strip()
     pid = (req.get("id") or "").strip()
+    if pid and not PID_RE.fullmatch(pid):
+        raise ValueError("档案 id 只能用小写字母、数字和连字符")
     if not pid:
         base = "".join(ch.lower() if ch.isalnum() and ch.isascii() else "-" for ch in name)
         pid = "-".join(p for p in base.split("-") if p) or ("model-" + time.strftime("%H%M%S"))
+
+    # 同名档案已存在：同一个模型目录复用该 id（重添加 = 覆盖刷新）；
+    # 不同目录则加数字后缀，别把另一份档案悄悄顶掉
+    want = os.path.normcase(os.path.abspath(pdir))
+
+    def _dir_of(pid_):
+        try:
+            with open(os.path.join(PROFILES, pid_ + ".json"), encoding="utf-8") as f:
+                return _profile_model_dir(json.load(f))
+        except Exception:
+            return None
+
+    if os.path.exists(os.path.join(PROFILES, pid + ".json")) and _dir_of(pid) != want:
+        n = 2
+        while True:
+            cand = "%s-%d" % (pid, n)
+            if not os.path.exists(os.path.join(PROFILES, cand + ".json")) or _dir_of(cand) == want:
+                pid = cand
+                break
+            n += 1
 
     port = int(req.get("port") or 8080)
     gpus = [int(g) for g in (req.get("gpus") or [])]
@@ -2094,11 +2163,14 @@ def make_profile(req):
         else:
             raise ValueError("这个目录里既没有 pack/ 也没有 .gguf / .strata，认不出来")
 
+        # 分块开关按家族分：Inkling 引擎只认 --chunk（自动值只有 512，实测慢 20%），
+        # 别的家族用 --prefill。传错名字引擎不报错，等于没设，所以必须分开。
+        chunk_flag, chunk_default = ("--chunk", 2048) if is_inkling else ("--prefill", 4096)
         args += ["--max-context", str(ctx), "--kv", kv,
                  "--conversation-cache-mib", str(int(req.get("conversation_cache_mib") or 0)),
                  "--expert-cache", "auto",
                  "--vram-reserve-mib", str(int(req.get("vram_reserve_mib") or 512)),
-                 "--prefill", str(req.get("prefill") or 4096)]
+                 chunk_flag, str(req.get("chunk" if is_inkling else "prefill") or chunk_default)]
 
     tok_dir = os.path.join(BASE, "data", "tok", pid)
     os.makedirs(tok_dir, exist_ok=True)
@@ -2131,13 +2203,15 @@ def make_profile(req):
              "est_hint": "按 fp8、单卡单槽实测；权重+专家另占约 5 GB，所以 16 GB 单卡实际能开到 512K，"
                          "1M 得三张卡分摊。"},
             {"group": "上下文与缓存", "key": "kv", "label": "KV 精度", "flag": "--kv",
-             "kind": "choice", "choices": ["fp8", "k8v8", "k8v4"], "value": "fp8",
-             "hint": "k8v8 和 fp8 都是 1 字节/元素（占用一样）；k8v4 的 V 只有 4 bit，KV 约 0.75×"},
+             "kind": "choice", "choices": ["fp8", "auto", "k8v8", "k8v4"], "value": "fp8",
+             "hint": "auto 让引擎按卡自选型（NVIDIA 给 fp8）；k8v8 和 fp8 都是 1 字节/元素（占用一样）；k8v4 的 V 只有 4 bit，KV 约 0.75×"},
             {"group": "显存与内存", "key": "vram_experts_gb", "label": "常驻显存的专家 (GB)",
              "flag": "--vram-experts-gb", "kind": "text", "value": "8.6",
              "hint": "16 GB 卡给 8~9；留不下就把专家交给内存"},
             {"group": "显存与内存", "key": "ram_experts_gb", "label": "放到内存的专家 (GB)",
              "flag": "--ram-experts-gb", "kind": "text", "value": "0"},
+            {"group": "并发", "key": "parallel", "label": "并发槽位 (--parallel)", "kind": "int", "value": 1, "target": "config",
+             "hint": "Inkling 原生连续批处理 1..64：多请求共享批解码；1 = 关（现状）"},
         ] if is_inkling else [
             {"group": "上下文与缓存", "key": "max_context", "label": "上下文长度",
              "flag": "--max-context", "kind": "int", "value": ctx,
@@ -2151,8 +2225,9 @@ def make_profile(req):
              "flag": "--expert-cache", "kind": "text", "value": "auto"},
             {"group": "显存与内存", "key": "vram_reserve_mib", "label": "显存预留 (MiB)",
              "flag": "--vram-reserve-mib", "kind": "int", "value": 512},
-            {"group": "预处理", "key": "prefill", "label": "预填块大小", "flag": "--prefill",
-             "kind": "text", "value": "4096"},
+            {"group": "预处理", "key": "chunk", "label": "预填块大小 (--chunk)", "flag": "--chunk",
+             "kind": "int", "value": 2048, "presets": [512, 1024, 2048, 3072],
+             "hint": "Inkling 只认 --chunk；自动值 512 实测慢 20%，2048 最快"},
         ]),
         "template": dict({
             "exe": exe,
@@ -2172,6 +2247,7 @@ def make_profile(req):
             "open_browser": False,
         }, **tmpl_extra),
     }
+    _portable_template(prof["template"])
     os.makedirs(PROFILES, exist_ok=True)
     path = os.path.join(PROFILES, pid + ".json")
     with open(path, "w", encoding="utf-8") as f:
@@ -2179,8 +2255,8 @@ def make_profile(req):
 
     cfg = load_cfg()
     cfg["done"] = True
-    cfg["models_dir"] = os.path.dirname(pdir) if not os.path.isdir(MODELS) else MODELS
-    cfg["expert_profile"] = EXPERT_PROFILE
+    cfg["models_dir"] = pkg_rel(os.path.dirname(pdir) if not os.path.isdir(MODELS) else MODELS)
+    cfg["expert_profile"] = pkg_rel(EXPERT_PROFILE)
     save_cfg(cfg)
     log("setup: wrote profile %s (%d args)" % (pid, len(args)))
     return {"id": pid, "path": path, "adapt": rep}
@@ -2235,6 +2311,7 @@ def _set_dpi_aware():
 
 def desktop():
     """Stock desktop window (WebView2 through pywebview): no browser chrome."""
+    global SRV
     # WebView2 only lines up with the frame when the process really is per-monitor DPI
     # aware; otherwise pywebview's pixel numbers are virtualised and the page is
     # rasterised 1.75x inside a smaller window.
@@ -2244,7 +2321,7 @@ def desktop():
 
     log("dpi awareness: %s" % aware)
 
-    # 启动 splash：独立透明小窗播游隼徽章（淡入-停留5s-渐隐），固定时间线自毁。
+    # 启动 splash：独立透明小窗播游隼徽章（淡入-停留3s-渐隐），固定时间线自毁。
     # 必须在 server/adopt_running 等慢初始化之前 spawn，否则徽章会迟到数秒；
     # 端口已被占用说明是重复启动，不 spawn。
     busy = port_busy(PORT)
@@ -2257,10 +2334,16 @@ def desktop():
             log("splash spawn failed: %r" % (exc,))
 
     if not busy:
-        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        log("launcher up on http://localhost:%d (desktop window)" % PORT)
+        SRV = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        threading.Thread(target=SRV.serve_forever, daemon=True).start()
+        log("launcher up on %s (desktop window)" % URL)
     elif _focus_existing():
+        return
+    else:
+        # Port occupied by another instance but its window wasn't found (title mismatch):
+        # don't create a second window with no server behind it; open the live one instead.
+        log("port %d busy and the other launcher window was not found; opening it in the browser" % PORT)
+        webbrowser.open(URL)
         return
 
     w, h, scale = _work_area()
@@ -2309,16 +2392,84 @@ def desktop():
 
 
 def browser():
+    global SRV
+    if SRV is not None:
+        # desktop() 绑好了端口、只是建窗失败就退到这里：server 还活着，但它挂在 daemon
+        # 线程上，browser() 一旦返回进程就退出、页面跟着断成“无法访问”。前台驻留把进程留住。
+        log("desktop window failed; keeping the bound server alive and opening %s" % URL)
+        webbrowser.open(URL)
+        threading.Event().wait()
     if port_busy(PORT):
-        webbrowser.open("http://localhost:%d/" % PORT)
+        webbrowser.open(URL)
         return
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    log("launcher up on http://localhost:%d" % PORT)
-    threading.Timer(0.6, lambda: webbrowser.open("http://localhost:%d/" % PORT)).start()
+    SRV = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    log("launcher up on %s" % URL)
+    threading.Timer(0.6, lambda: webbrowser.open(URL)).start()
     try:
-        srv.serve_forever()
+        SRV.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+def prune_stale_procs():
+    """引擎在 data\\appdata\\Strata\\procs 给每个实例留一条记录（记录里是绝对命令行），
+    正常退出会自己删。整包被复制/搬走后这些命令行已经失效，新机器上万一 PID 撞上，
+    引擎会以为"已经有一个实例在跑"。这里只清“可执行文件已经不存在”的记录，
+    活着的实例一条都不动。"""
+    d = os.path.join(BASE, "data", "appdata", "Strata", "procs")
+    if not os.path.isdir(d):
+        return
+    for name in os.listdir(d):
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(d, name)
+        try:
+            with open(p, encoding="utf-8") as f:
+                rec = json.load(f)
+            cmd = rec.get("cmd") or []
+            exe = cmd[0] if cmd and isinstance(cmd[0], str) else ""
+            if exe and not os.path.exists(exe):
+                os.remove(p)
+                log("proc record removed (its exe is gone): %s" % name)
+        except (OSError, ValueError):
+            continue
+
+
+def refresh_shortcut():
+    """包内 .lnk 里是绝对路径，整包搬走后会指回旧位置。启动时按当前包根重写一次；
+    没有 lnk、或者已经指对地方就什么都不做（只读文件判断，不碰 COM）。
+    用 -EncodedCommand 传脚本，中文路径不受控制台代码页影响。"""
+    lnk = os.path.join(BASE, "DYYS-Strata-Portable.lnk")
+    want = os.path.join(BASE, "启动.bat")
+    if not (os.path.exists(lnk) and os.path.exists(want)):
+        return
+    try:
+        with open(lnk, "rb") as f:
+            raw = f.read()
+        if want.encode("utf-16-le") in raw:
+            return
+    except OSError:
+        return
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        return
+
+    def q(s):
+        return "'" + s.replace("'", "''") + "'"
+
+    script = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s);"
+              "$s.TargetPath=$env:ComSpec;"
+              "$s.Arguments='/c \"' + %s + '\"';"
+              "$s.WorkingDirectory=%s;"
+              "$s.IconLocation=%s;"
+              "$s.Save()" % (q(lnk), q(want), q(BASE), q(os.path.join(BASE, "icon.ico"))))
+    try:
+        subprocess.run([ps, "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                        base64.b64encode(script.encode("utf-16-le")).decode()],
+                       capture_output=True, timeout=60, creationflags=NO_WINDOW)
+        log("package shortcut re-pointed at this folder")
+    except Exception as exc:
+        log("shortcut refresh failed: %r" % (exc,))
 
 
 def main():
@@ -2326,6 +2477,8 @@ def main():
     # 这里先清扫；正常退出时 atexit 再清一次自己派生的。
     sweep_upd_children("startup")
     atexit.register(sweep_upd_children, "exit")
+    prune_stale_procs()
+    threading.Thread(target=refresh_shortcut, daemon=True).start()
     if "--browser" in sys.argv:
         browser()
     else:
