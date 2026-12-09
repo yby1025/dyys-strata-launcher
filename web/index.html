@@ -153,6 +153,42 @@ html[data-theme="light"] #updMask .um-row .v code { background: #eef2f6; }
 html[data-theme="light"] #updMask .um-bar { background: #e6ecf2; }
 html[data-theme="light"] #updMask .um-new { color: #b0720e; }
 
+/* ---------- 「获取模型」：引擎支持的模型目录 + 逐项下载 ---------- */
+#amPanel .am-cat { display: none; margin: 10px 0 4px; }
+#amPanel .am-cat.on { display: block; }
+#amPanel .am-chead { display: flex; gap: 9px; align-items: center; flex-wrap: wrap;
+                     font-size: 12.6px; color: var(--muted); margin: 2px 0 10px; }
+#amPanel .am-chead b { color: var(--text); font-size: 13.2px; font-weight: 600; }
+#amPanel .am-chead .am-dir { margin-left: auto; }
+#amPanel .am-chead code { font-size: 11.8px; }
+#amPanel .am-mrow { border: 1px solid rgba(128,140,160,.32); border-radius: 9px;
+                    padding: 9px 12px; margin-bottom: 8px; }
+#amPanel .am-mhead { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#amPanel .am-mhead b { font-size: 13.4px; }
+#amPanel .am-tag { font-size: 11px; padding: 1px 7px; border-radius: 20px;
+                   border: 1px solid rgba(128,140,160,.42); color: var(--muted); white-space: nowrap; }
+#amPanel .am-repo { font-size: 11.4px; color: var(--muted); opacity: .66;
+                    max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#amPanel .am-files { margin-top: 8px; display: grid; gap: 7px; }
+#amPanel .am-file { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; font-size: 12.7px; }
+#amPanel .am-fname { flex: 1 1 240px; min-width: 0; overflow: hidden;
+                     text-overflow: ellipsis; white-space: nowrap; }
+#amPanel .am-local { color: var(--accent); border-color: var(--accent-dim); }
+#amPanel .am-pinfo { flex: 0 0 auto; font-size: 11.8px; color: var(--muted); white-space: nowrap; }
+#amPanel .am-prog { flex: 0 0 90px; margin-left: auto; height: 6px; border-radius: 4px;
+                    background: rgba(128,140,160,.22); overflow: hidden; }
+#amPanel .am-prog i { display: block; height: 100%; width: 0; background: var(--accent);
+                      transition: width .3s ease; }
+#amPanel .am-file.am-done .am-fname { opacity: .78; }
+#amPanel .am-danger { color: #f97362; border-color: rgba(249,115,98,.55); }
+#amPanel .am-danger:hover { background: rgba(249,115,98,.12); }
+#amPanel .am-danger:disabled { opacity: .55; }
+#amPanel .am-err { font-size: 12px; color: var(--warn); margin: 6px 0; line-height: 1.5; }
+html[data-theme="light"] #amPanel .am-danger { color: #c2410c; border-color: rgba(194,65,12,.4); }
+html[data-theme="light"] #amPanel .am-mrow { border-color: #dbe4ee; }
+html[data-theme="light"] #amPanel .am-tag { border-color: #d5dfe9; }
+html[data-theme="light"] #amPanel .am-prog { background: #e3ebf4; }
+
 /* ---------- 矮窗响应式（1080p / 拉矮边框） ---------- */
 @media (max-height: 760px) {
   .sidebar { padding: 12px 10px 10px; gap: 10px; }

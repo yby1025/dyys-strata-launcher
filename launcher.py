@@ -25,7 +25,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UI = {}          # 桌面窗口句柄等运行期对象（"选择目录"要拿它弹原生对话框）
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
+import urllib.parse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(BASE, "web")
@@ -620,6 +621,18 @@ class Handler(BaseHTTPRequestHandler):
                                        "check": {"state": UPD_CHK["state"], "error": UPD_CHK["error"],
                                                  "elapsed": int(time.time() - UPD_CHK["started"]) if UPD_CHK["started"] else 0},
                                        "at": UPD["at"]})
+        if p == "/api/catalog":
+            qs = parse_qs(u.query or "")
+            job = CATALOG_JOBS.get((qs.get("id") or [""])[0])
+            if job is None:
+                return self.send_json({"state": "gone"}, 404)
+            return self.send_json(catalog_snapshot(job))
+        if p == "/api/dl":
+            qs = parse_qs(u.query or "")
+            job = DL_JOBS.get((qs.get("id") or [""])[0])
+            if job is None:
+                return self.send_json({"state": "gone"}, 404)
+            return self.send_json(dl_snapshot(job))
         if p == "/api/state":
             profiles = []
             for pr in load_profiles():
@@ -637,6 +650,7 @@ class Handler(BaseHTTPRequestHandler):
                 "setup": setup_state(),
                 "paths": {"strata": STRATA, "terminal": ENGINE_HOST, "config_dir": ENGINE_HOST,
                           "launcher": BASE, "engine": ENGINE_DIR, "models": MODELS},
+                "dl_dir": load_cfg().get("dl_dir") or "",
             })
         if p == "/api/theme":
             q = parse_qs(u.query)
@@ -708,10 +722,43 @@ class Handler(BaseHTTPRequestHandler):
                         pass
             return self.send_json({"ok": True})
 
+        if p == "/api/catalog":
+            job = catalog_start()
+            log("catalog: job %s started" % job["id"])
+            return self.send_json({"ok": True, "job": job["id"]})
+
+        if p == "/api/dl":
+            req = self.body()
+            try:
+                job = dl_start(req)
+            except ValueError as exc:
+                return self.send_json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                log("dl: start failed: %r" % (exc,))
+                return self.send_json({"ok": False, "error": "下载没起来：%s" % exc}, 500)
+            if job["state"] == "done":
+                return self.send_json({"ok": True, "job": "", "state": "done", "note": job["note"]})
+            log("dl: job %s started %s -> %s" % (job["id"], job["file"], job["dest"]))
+            return self.send_json({"ok": True, "job": job["id"]})
+
+        if p == "/api/dl/cancel":
+            req = self.body()
+            job = DL_JOBS.get(str(req.get("job") or ""))
+            if job:
+                job["cancel"] = True
+                resp = job.get("resp")
+                if resp is not None:
+                    try:
+                        resp.close()          # 立刻把阻塞中的 read 打断
+                    except Exception:
+                        pass
+            return self.send_json({"ok": True})
+
         if p == "/api/setup/pick-dir":
             req = self.body()
             try:
-                path = pick_dir((req.get("initial") or "").strip() or MODELS)
+                path = pick_dir((req.get("initial") or "").strip() or MODELS,
+                                (req.get("desc") or "").strip() or None)
             except Exception as exc:
                 log("setup: pick-dir failed: %r" % (exc,))
                 return self.send_json({"ok": False, "error": "打开选目录对话框失败：%s" % exc}, 500)
@@ -1719,14 +1766,307 @@ def prepare_snapshot(job):
             "elapsed": round(time.time() - job["t0"], 1) if job["state"] == "running" else job["elapsed"]}
 
 
-def pick_dir(initial=None):
+# ---------------------------------------------------------------- 获取模型（目录 + 下载）
+CATALOG_JOBS = {}
+DL_JOBS = {}
+HF_HOSTS = ["https://huggingface.co", "https://hf-mirror.com"]
+UA_HTTP = "DYYS-Strata-Launcher"
+REPO_RE = re.compile(r"^[\w.\-]+/[\w.\-]+$")
+
+# 官方打包组织：strata-engine 下的仓库就是引擎能直接吃的 .strata 包
+CATALOG_AUTHORS = ("strata-engine",)
+# 想要更多来源：config.json 里写 "catalog_authors": ["strata-engine", "某人"]，
+# 或 "catalog_repos": ["unsloth/Qwen4-35B-A3B-GGUF"] 直接点名仓库。
+PAYLOAD_EXT = (".strata", ".gguf", ".safetensors", ".part-aa", ".part-ab", ".part-ac",
+               ".part-ad", ".part-ae", ".json", ".jinja", ".model")
+JUNK_DIRS = ("assets/", "images/", "docs/")
+
+
+class _Cancelled(Exception):
+    pass
+
+
+HF_STATE = {"best": None, "dead": set()}
+
+
+def hf_hosts():
+    """站点顺序：config 里指定的 > 上次能用的 > 官方站 > 镜像站；试不通的本次会话先跳过。"""
+    cfg = load_cfg()
+    ep = (cfg.get("hf_endpoint") or "").strip().rstrip("/")
+    order, seen = [], set()
+    for h in [ep] + [HF_STATE["best"]] + HF_HOSTS:
+        if h and h not in seen:
+            seen.add(h)
+            order.append(h)
+    alive = [h for h in order if h not in HF_STATE["dead"]]
+    return alive or order
+
+
+def _brief(exc, limit=140):
+    s = "%s: %s" % (type(exc).__name__, exc)
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def hf_json(path, timeout=9):
+    """按顺序试各站点，返回 (json, base)；成功的站点记下来，下次先用它。"""
+    last = None
+    for base in hf_hosts():
+        try:
+            req = urllib.request.Request(base + path,
+                                        headers={"User-Agent": UA_HTTP, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                HF_STATE["best"] = base
+                return json.loads(r.read().decode("utf-8", "replace")), base
+        except urllib.error.HTTPError as exc:                     # 站点在，只是这个路径 404
+            HF_STATE["best"] = base
+            last = exc
+            break
+        except Exception as exc:                                   # noqa: BLE001
+            HF_STATE["dead"].add(base)
+            last = exc
+    raise last or RuntimeError("没有可用的下载站点")
+
+
+def want_file(name):
+    low = name.lower()
+    if any(j in low for j in JUNK_DIRS):
+        return False
+    if low.endswith((".md", ".svg", ".png", ".gif", ".jpg", ".py", ".txt", ".pdf", ".ipynb")):
+        return False
+    if low.split("/")[-1] in ("sha256sums", "sha256sums.txt", ".gitattributes", "notice"):
+        return False
+    return low.endswith(PAYLOAD_EXT)
+
+
+def catalog_start():
+    job = {"id": "%d" % int(time.time() * 1000), "state": "running", "items": [],
+           "total": 0, "done": 0, "cancel": False, "error": None, "t0": time.time()}
+    CATALOG_JOBS[job["id"]] = job
+    for old_id in [k for k, v in CATALOG_JOBS.items() if v["state"] == "done"][:-5]:
+        CATALOG_JOBS.pop(old_id, None)
+
+    cfg = load_cfg()
+    authors = tuple(cfg.get("catalog_authors") or CATALOG_AUTHORS)
+    extra = list(cfg.get("catalog_repos") or [])
+
+    def add_repo(repo, downloads=0, note=None):
+        item = {"repo": repo, "name": repo.split("/")[-1], "downloads": downloads,
+                "owner": repo.split("/")[0], "files": [], "error": note, "endpoint": ""}
+        if REPO_RE.match(repo):
+            try:
+                info, base = hf_json("/api/models/%s?blobs=true" % repo)
+                item["endpoint"] = base
+                for s in info.get("siblings") or []:
+                    fname = s.get("rfilename") or ""
+                    if not want_file(fname):
+                        continue
+                    size = s.get("size") or ((s.get("lfs") or {}).get("size")) or 0
+                    item["files"].append({"name": fname, "size": int(size or 0),
+                                          "local": os.path.isfile(os.path.join(MODELS, fname))})
+                item["files"].sort(key=lambda x: (-x["size"], x["name"]))
+                item["error"] = None if item["files"] else "仓库里没有可下载的 .strata / .gguf"
+            except Exception as exc:                               # noqa: BLE001
+                item["error"] = "取不到文件列表（%s）" % _brief(exc, 90)
+                log("catalog: %s failed: %r" % (repo, exc))
+        else:
+            item["error"] = "仓库名不合法"
+        job["items"].append(item)
+        job["done"] += 1
+
+    def run():
+        try:
+            seen = set()
+            job["total"] = len(extra) + len(authors)
+            for repo in extra:
+                if job.get("cancel"):
+                    break
+                seen.add(repo.lower())
+                add_repo(repo, 0, None)
+            for author in authors:
+                if job.get("cancel"):
+                    break
+                try:
+                    lst, base = hf_json("/api/models?author=%s&limit=100&full=true&sort=downloads&direction=-1"
+                                        % urllib.parse.quote(author))
+                except Exception as exc:                           # noqa: BLE001
+                    job["error"] = "取 %s 的仓库列表失败：%s" % (author, _brief(exc, 90))
+                    log("catalog: author %s failed: %r" % (author, exc))
+                    job["done"] += 1
+                    continue
+                rows = [m for m in lst if (m.get("id") or "").lower() not in seen]
+                rows.sort(key=lambda m: -(m.get("downloads") or 0))
+                job["total"] += max(0, len(rows) - 1)
+                for m in rows:
+                    if job.get("cancel"):
+                        break
+                    seen.add((m.get("id") or "").lower())
+                    add_repo(m.get("id") or "", m.get("downloads") or 0, None)
+        except Exception as exc:                                   # noqa: BLE001
+            job["error"] = _brief(exc)
+            log("catalog: crashed: %r" % (exc,))
+        finally:
+            job["state"] = "done"
+            job["elapsed"] = round(time.time() - job["t0"], 1)
+            log("catalog: %s done in %ss, %d repo(s)" % (job["id"], job["elapsed"], len(job["items"])))
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+def catalog_snapshot(job):
+    return {"state": job["state"], "items": job["items"], "total": job["total"],
+            "done": job["done"], "error": job["error"],
+            "elapsed": round(time.time() - job["t0"], 1)}
+
+
+def _fetch_into(url, part, job):
+    """把 url 续传进 part，边写边更新进度。"""
+    got = os.path.getsize(part) if os.path.isfile(part) else 0
+    headers = {"User-Agent": UA_HTTP, "Accept": "*/*"}
+    if got:
+        headers["Range"] = "bytes=%d-" % got
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        job["resp"] = r          # 取消时从别的线程 close() 打断阻塞的 read
+        status = getattr(r, "status", None) or r.getcode() or 200
+        mode = "wb"
+        if got and status == 206:
+            mode = "ab"
+        elif got and status == 200:                                # 站点不认 Range
+            got = 0
+            job["got"] = 0
+        if job["total"] <= 0:
+            try:
+                job["total"] = int(r.headers.get("Content-Length") or 0) + (got if mode == "ab" else 0)
+            except (TypeError, ValueError):
+                job["total"] = 0
+        mark, last = got, time.time()
+        with open(part, mode) as f:
+            while True:
+                if job.get("cancel"):
+                    raise _Cancelled()
+                try:
+                    buf = r.read(256 * 1024)
+                except Exception:
+                    if job.get("cancel"):        # 取消时 socket 被关掉，别当成网络错误
+                        raise _Cancelled()
+                    raise
+                if not buf:
+                    break
+                f.write(buf)
+                got += len(buf)
+                job["got"] = got
+                now = time.time()
+                if now - last >= 0.5:
+                    job["speed"] = (got - mark) / max(now - last, 1e-6)
+                    mark, last = got, now
+    job["got"] = got
+    return got
+
+
+def dl_start(req):
+    """后台下载一个模型文件到指定目录，支持断点续传与取消。"""
+    repo = str(req.get("repo") or "").strip()
+    name = str(req.get("file") or "").strip().replace("/", "\\")
+    dest = str(req.get("dir") or "").strip()
+    total = int(req.get("size") or 0)
+    if not REPO_RE.match(repo):
+        raise ValueError("仓库名不合法")
+    if not name or ".." in name or not want_file(name.replace("\\", "/")):
+        raise ValueError("文件名不合法")
+    if not dest:
+        raise ValueError("先选一个保存目录")
+    dest = os.path.abspath(os.path.expandvars(os.path.expanduser(dest)))
+    os.makedirs(dest, exist_ok=True)
+    flat = os.path.basename(name)
+    target = os.path.join(dest, flat)
+    part = target + ".part"
+    cfg = load_cfg()
+    cfg["dl_dir"] = dest
+    save_cfg(cfg)
+
+    job = {"id": "%d" % int(time.time() * 1000), "state": "running", "repo": repo, "file": name,
+           "dest": dest, "target": target, "total": total,
+           "got": os.path.getsize(part) if os.path.isfile(part) else 0,
+           "speed": 0.0, "error": None, "note": None, "cancel": False, "t0": time.time()}
+    if os.path.isfile(target) and (not total or os.path.getsize(target) >= total):
+        job["got"] = job["total"] = os.path.getsize(target)
+        job["state"] = "done"
+        job["note"] = "这个文件已经在目录里了，没再下一遍"
+        return job
+    DL_JOBS[job["id"]] = job
+    for old_id in [k for k, v in DL_JOBS.items() if v["state"] in ("done", "error", "cancelled")][:-5]:
+        DL_JOBS.pop(old_id, None)
+
+    def run():
+        try:
+            for base in hf_hosts():
+                url = "%s/%s/resolve/main/%s?download=true" % (base, repo, quote(name.replace("\\", "/")))
+                try:
+                    _fetch_into(url, part, job)
+                    job["error"] = None
+                    break
+                except _Cancelled:
+                    job["state"] = "cancelled"
+                    job["note"] = "已取消，已下的部分留在 .part 里，再点下载会接着下"
+                    log("dl: %s cancelled at %d bytes" % (name, job["got"]))
+                    return
+                except Exception as exc:                           # noqa: BLE001
+                    if job.get("cancel"):                          # 关 socket 引起的异常 = 取消
+                        job["state"] = "cancelled"
+                        job["note"] = "已取消，已下的部分留在 .part 里，再点下载会接着下"
+                        job["got"] = os.path.getsize(part) if os.path.isfile(part) else 0
+                        log("dl: %s cancelled at %d bytes" % (name, job["got"]))
+                        return
+                    job["error"] = "%s 下载失败：%s" % (base.split("//")[-1], _brief(exc, 90))
+                    job["got"] = os.path.getsize(part) if os.path.isfile(part) else 0
+                    log("dl: %s failed on %s: %r" % (name, base, exc))
+            else:
+                job["state"] = "error"
+                return
+            size = os.path.getsize(part)
+            if job["total"] and size < job["total"]:
+                job["state"] = "error"
+                job["error"] = "下载不完整（%d / %d 字节），再点一次可续传" % (size, job["total"])
+                return
+            os.replace(part, target)
+            job["got"] = job["total"] = size
+            job["state"] = "done"
+            job["note"] = "已保存到 %s" % target
+            log("dl: %s done (%d bytes) -> %s" % (name, size, target))
+        except Exception as exc:                                   # noqa: BLE001
+            job["state"] = "error"
+            job["error"] = _brief(exc)
+            log("dl: %s crashed: %r" % (name, exc))
+        finally:
+            job["speed"] = 0.0
+            job["elapsed"] = round(time.time() - job["t0"], 1)
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+def dl_snapshot(job):
+    pct = round(job["got"] * 100.0 / job["total"], 1) if job["total"] else None
+    return {"state": job["state"], "repo": job["repo"], "file": job["file"],
+            "dir": job["dest"], "target": job["target"], "got": job["got"],
+            "total": job["total"], "pct": pct, "speed": round(job["speed"] or 0, 1),
+            "error": job["error"], "note": job["note"],
+            "elapsed": round(time.time() - job["t0"], 1)}
+
+
+def pick_dir(initial=None, desc=None):
     """原生“选择文件夹”对话框：优先 pywebview（挂在启动器窗口上），退回 PowerShell。"""
     initial = initial or MODELS
     win = UI.get("win")
     if win is not None:
         try:
             import webview
-            res = win.create_file_dialog(webview.FOLDER_DIALOG, directory=initial, allow_multiple=False)
+            try:
+                res = win.create_file_dialog(webview.FOLDER_DIALOG, directory=initial,
+                                             allow_multiple=False, dialog_title=desc or "选择目录")
+            except TypeError:
+                res = win.create_file_dialog(webview.FOLDER_DIALOG, directory=initial, allow_multiple=False)
             if res is None:
                 return ""
             if isinstance(res, (list, tuple)):
@@ -1734,14 +2074,15 @@ def pick_dir(initial=None):
             return str(res)
         except Exception as exc:                                   # noqa: BLE001
             log("setup: pywebview dialog failed (%r), falling back to powershell" % (exc,))
-    return pick_dir_powershell(initial)
+    return pick_dir_powershell(initial, desc)
 
 
-def pick_dir_powershell(initial):
+def pick_dir_powershell(initial, desc=None):
+    desc = (desc or "选择模型目录").replace("'", "''")
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
         "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-        "$d.Description = '选择模型目录';"
+        "$d.Description = '%s';"
         "$d.ShowNewFolderButton = $true;"
         "if (Test-Path -LiteralPath '%s') { $d.SelectedPath = '%s' };"
         "$f = New-Object System.Windows.Forms.Form;"
@@ -1751,7 +2092,7 @@ def pick_dir_powershell(initial):
         "try { $f.Show() } catch {};"
         "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath };"
         "$f.Dispose()"
-    ) % (initial.replace("'", "''"), initial.replace("'", "''"))
+    ) % (desc, initial.replace("'", "''"), initial.replace("'", "''"))
     exe = (shutil.which("powershell")
            or os.path.join(os.environ.get("SystemRoot", r"C:\\Windows"),
                            "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
@@ -2472,11 +2813,148 @@ def refresh_shortcut():
         log("shortcut refresh failed: %r" % (exc,))
 
 
+# ------------------------------------------------------------- webview 缓存卫生
+# WebView2（Chromium 内核）清理自己的缓存时走的是 Windows 外壳接口，结果是 Code Cache、
+# GPUCache、BrowserMetrics 和成堆的 GUID.tmp 全被扔进回收站，而不是直接抹掉。
+# 这里在启动前和退出后各扫一次：目录内的残留直接永久删除（不进回收站），已经进了
+# 回收站的条目按原路径精准捞出来删掉——只碰 webview 缓存，其它误删文件一律不动。
+
+WEBVIEW_ROOT = os.path.join(BASE, "data", "webview")
+_DATA_TEMP = os.path.join(BASE, "data", "temp")
+_LOOSE_CACHE_DIRS = ("Code Cache", "GPUCache", "ShaderCache", "GrShaderCache",
+                     "GraphiteDawnCache", "DawnCache", "DawnGraphiteCache",
+                     "BrowserMetrics", "Crashpad", "Cache", "cache")
+_GUID_DIR_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _lp(path):
+    """长路径前缀：EBWebView 里的路径很容易撑破 260。"""
+    if os.name != "nt":
+        return path
+    path = os.path.abspath(path)
+    if path.startswith("\\\\?\\"):
+        return path
+    return "\\\\?\\" + path
+
+
+def _rm(path):
+    """永久删除一个文件或目录树；删不掉就老实返回 False（回收站里的条目常被占用/被 ACL 挡）。"""
+    p = _lp(path)
+    try:
+        if os.path.isdir(p) and not os.path.islink(path):
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            os.remove(p)
+    except OSError:
+        pass
+    return not os.path.exists(p)
+
+
+def sweep_webview_cache(tag="startup"):
+    """清掉 EBWebView 下遗留的缓存目录和 *.tmp，永久删除，绝不进回收站。"""
+    root = os.path.join(WEBVIEW_ROOT, "EBWebView")
+    if not os.path.isdir(root):
+        return 0
+    cutoff = time.time() - 180        # 放过刚写出来的，免得跟正在跑的 webview 抢文件
+    gone = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in list(dirnames):
+            full = os.path.join(dirpath, d)
+            if d in _LOOSE_CACHE_DIRS:
+                dirnames.remove(d)
+                gone += 1 if _rm(full) else 0
+            elif _GUID_DIR_RE.match(d.lower()):
+                try:
+                    if os.path.getmtime(_lp(full)) < cutoff and not os.listdir(_lp(full)):
+                        dirnames.remove(d)
+                        gone += 1 if _rm(full) else 0
+                except OSError:
+                    pass
+        for f in filenames:
+            if not f.lower().endswith((".tmp", ".log")):
+                continue
+            full = os.path.join(dirpath, f)
+            try:
+                if os.path.getmtime(_lp(full)) > cutoff:
+                    continue
+            except OSError:
+                continue
+            gone += 1 if _rm(full) else 0
+    if gone:
+        log("webview cache swept (%s): %d items" % (tag, gone))
+    return gone
+
+
+def _recycle_original(meta_path):
+    """读 $I 元数据里的原始路径（v2 有 16 字节头 + 路径长度，老格式直接是 UTF-16 尾巴）。"""
+    try:
+        with open(_lp(meta_path), "rb") as f:
+            b = f.read()
+    except OSError:
+        return ""
+    if len(b) < 28:
+        return ""
+    try:
+        if int.from_bytes(b[:8], "little") == 2:
+            n = int.from_bytes(b[24:28], "little", signed=True)
+            raw = b[28:28 + n * 2]
+        else:
+            raw = b[24:]
+        return raw.decode("utf-16-le", "ignore").rstrip("\x00")
+    except ValueError:
+        return ""
+
+
+def purge_recycled(prefixes, tag="exit"):
+    """把回收站里原路径落在 prefixes 底下的条目删掉；别的条目一条都不碰。"""
+    if os.name != "nt":
+        return 0
+    want = [os.path.abspath(p).lower().rstrip("\\") + "\\" for p in prefixes]
+    gone = 0
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        binroot = "%s:\\$Recycle.Bin" % letter
+        try:
+            sids = os.listdir(_lp(binroot))
+        except OSError:
+            continue                                   # 这个盘没有回收站 / 没权限
+        for sid in sids:
+            if not sid.startswith("S-"):
+                continue
+            folder = os.path.join(binroot, sid)
+            try:
+                names = os.listdir(_lp(folder))
+            except OSError:
+                continue
+            for n in names:
+                if not n.startswith("$I"):
+                    continue
+                meta = os.path.join(folder, n)
+                orig = _recycle_original(meta).lower()
+                if not orig or not any(orig.startswith(w) for w in want):
+                    continue
+                gone += 1 if _rm(os.path.join(folder, "$R" + n[2:])) else 0
+                _rm(meta)
+    if gone:
+        log("recycle bin purged (%s): %d webview leftovers" % (tag, gone))
+    return gone
+
+
+def cleanup_on_exit():
+    """收窗后 webview 子进程还会再抖一两秒，等它收干净再扫，扫两遍。"""
+    for delay in (1.0, 2.5):
+        time.sleep(delay)
+        sweep_webview_cache("exit")
+        purge_recycled([WEBVIEW_ROOT, _DATA_TEMP], "exit")
+
+
 def main():
     # 上一轮启动器若被外杀（任务管理器/重启脚本），它派生的更新子进程会孤儿持锁，
     # 这里先清扫；正常退出时 atexit 再清一次自己派生的。
     sweep_upd_children("startup")
     atexit.register(sweep_upd_children, "exit")
+    # webview 缓存同理：开窗前扫一遍免得上轮垃圾被 Chromium 再翻一遍，收窗后再扫+清回收站。
+    sweep_webview_cache("startup")
+    atexit.register(cleanup_on_exit)
     prune_stale_procs()
     threading.Thread(target=refresh_shortcut, daemon=True).start()
     if "--browser" in sys.argv:

@@ -20,9 +20,11 @@
         <input id="amDir" type="text" readonly placeholder="点“选择目录…”挑模型根目录，例如 D:\AI\Models">
         <button class="ghost" id="amPick">选择目录…</button>
         <button class="ghost" id="amScan">扫描</button>
+        <button class="ghost" id="amGet">获取模型</button>
         <button class="ghost" id="amCancel" style="display:none">取消</button>
       </div>
       <div class="am-msg" id="amMsg"></div>
+      <div class="am-cat" id="amCat"></div>
       <div class="am-cands" id="amCands"></div>
       <div class="am-form" id="amForm">
         <div class="am-out" id="amPickInfo"></div>
@@ -48,7 +50,17 @@
     async function post(url, body) {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                    body: JSON.stringify(body || {}) });
-      return r.json();
+      return asJson(r);
+    }
+
+    // 启动器还是旧进程时，接口会返回 404 的 HTML 页面；这里换成一句人话
+    async function asJson(r) {
+      const t = await r.text();
+      try {
+        return JSON.parse(t);
+      } catch (e) {
+        throw new Error('启动器还在用旧进程（新接口没生效）：把启动器窗口整个关掉，再用快捷方式重开一次');
+      }
     }
 
     async function pick() {
@@ -236,6 +248,307 @@
       }
     }
 
+    /* ---------------- 获取模型：列引擎支持的模型目录 + 逐文件下载 ---------------- */
+    let catItems = null, catBusy = false, dlDir = '', queue = [], dlRunning = false;
+    let dlJob = null, dlCur = null, lastCancel = false;
+
+    function fmtSize(b) {
+      if (!b) return '未知体积';
+      const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let i = 0, v = b;
+      while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+      return (i >= 3 ? v.toFixed(2) : v.toFixed(0)) + ' ' + u[i];
+    }
+
+    function toggleCat() {
+      const box = $('amCat');
+      const shown = box.classList.contains('on');
+      box.classList.toggle('on', !shown);
+      if (shown) return;
+      if (!catItems) loadCatalog(); else renderCat();
+    }
+
+    async function loadCatalog() {
+      if (catBusy) return;
+      catBusy = true;
+      const box = $('amCat');
+      box.classList.add('on');
+      box.innerHTML = '<div class="am-chead">正在问模型库有哪些能下的…</div>';
+      try {
+        const j = await post('/api/catalog', {});
+        if (!j.ok || !j.job) { box.innerHTML = ''; return setMsg(j.error || '取目录没起来', 'warn'); }
+        for (;;) {
+          await new Promise(r => setTimeout(r, 800));
+          let s;
+          try { s = await asJson(await fetch('/api/catalog?id=' + encodeURIComponent(j.job))); }
+          catch (e) { box.innerHTML = ''; return setMsg('读取模型目录失败：' + e.message, 'warn'); }
+          if (s.state === 'running') {
+            setMsg('取目录中… ' + (s.done || 0) + '/' + (s.total || '?') + ' 个仓库');
+            continue;
+          }
+          catItems = s.items || [];
+          setMsg('模型目录取回来了：' + catItems.length + ' 个仓库。');
+          renderCat(s.error);
+          break;
+        }
+      } catch (e) {
+        setMsg('取目录出错：' + e.message, 'warn');
+      } finally {
+        catBusy = false;
+      }
+    }
+
+    async function renderCat(err) {
+      const box = $('amCat');
+      const list = catItems || [];
+      if (!dlDir) {
+        try {
+          const st = await asJson(await fetch('/api/state'));
+          dlDir = st.dl_dir || (st.paths && st.paths.models) || '';
+        } catch (e) {}
+      }
+      const nfile = list.reduce((n, it) => n + (it.files || []).length, 0);
+      const h = [];
+      h.push('<div class="am-chead"><b>引擎支持的模型</b><span>' + list.length + ' 个仓库 · ' +
+             nfile + ' 个文件</span><span class="am-dir">保存到 <code id="amDlDir">' +
+             esc(dlDir || '还没选目录') + '</code></span>' +
+             '<button class="ghost" id="amDlPick">换保存目录</button>' +
+             '<button class="ghost" id="amDlRefresh">刷新目录</button>' +
+             (dlRunning || queue.length ? '<button class="ghost am-danger" id="amDlCancel">取消下载</button>' : '') +
+             '</div>');
+      if (err) h.push('<div class="am-err">' + esc(err) + '</div>');
+      list.forEach((it, i) => {
+        const files = it.files || [];
+        const size = files.reduce((n, f) => n + (f.size || 0), 0);
+        h.push('<div class="am-mrow"><div class="am-mhead"><span><b>' + esc(it.name || it.repo) + '</b>' +
+               (it.downloads ? ' <span class="am-tag">↓' + esc(it.downloads) + '</span>' : '') + '</span>' +
+               '<span class="am-repo">' + esc(it.repo) + '</span>' +
+               '<span class="am-out">' + (files.length
+                 ? files.length + ' 个文件 · ' + esc(fmtSize(size))
+                 : esc(it.error || '没有可下载的文件')) + '</span>' +
+               (files.length ? '<button class="ghost am-all" data-i="' + i + '">整包下载</button>' : '') +
+               '</div>');
+        if (files.length) {
+          h.push('<div class="am-files">');
+          files.forEach((f, k) => {
+            h.push('<div class="am-file" data-i="' + i + '" data-k="' + k + '">' +
+                   '<span class="am-fname" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
+                   (f.local ? '<span class="am-tag am-local">本机已有</span>' : '') +
+                   '<span class="am-pinfo">' + esc(fmtSize(f.size)) + '</span>' +
+                   '<span class="am-prog"><i></i></span>' +
+                   '<button class="ghost am-dl" data-i="' + i + '" data-k="' + k + '">下载</button></div>');
+          });
+          h.push('</div>');
+        }
+        h.push('</div>');
+      });
+      if (!list.length) h.push('<div class="am-err">没拿到任何仓库，点「刷新目录」再试一次。</div>');
+      box.innerHTML = h.join('');
+
+      const pick = $('amDlPick');
+      if (pick) pick.onclick = pickSaveDir;
+      const ref = $('amDlRefresh');
+      if (ref) ref.onclick = () => { catItems = null; loadCatalog(); };
+      const can = $('amDlCancel');
+      if (can) can.onclick = cancelAll;
+
+      box.querySelectorAll('.am-all').forEach(b => {
+        b.onclick = () => {
+          const i = +b.dataset.i;
+          const repo = catItems[i].repo;
+          enqueue((catItems[i].files || []).map((f, k) => ({ i, k, repo, file: f.name, size: f.size })));
+        };
+      });
+      box.querySelectorAll('.am-dl').forEach(b => {
+        const i = +b.dataset.i, k = +b.dataset.k;
+        const it = (catItems[i].files || [])[k];
+        if (it) b.onclick = () => onRowBtn(i, k, it);
+      });
+      updateBtns();
+      if (dlCur) refreshHeader();
+    }
+
+    // 顶部「取消下载」按钮只在有任务时才有，任务状态变了要重画一次
+    function refreshHeader() {
+      const head = $('amCat').querySelector('.am-chead');
+      if (!head) return;
+      const has = dlRunning || queue.length > 0;
+      let btn = head.querySelector('#amDlCancel');
+      if (has && !btn) {
+        btn = document.createElement('button');
+        btn.className = 'ghost am-danger';
+        btn.id = 'amDlCancel';
+        btn.textContent = '取消下载';
+        btn.onclick = cancelAll;
+        head.appendChild(btn);
+      } else if (!has && btn) {
+        btn.remove();
+      }
+    }
+
+    function updateBtns() {
+      $('amCat').querySelectorAll('.am-file').forEach(row => {
+        const i = +row.dataset.i, k = +row.dataset.k;
+        const b = row.querySelector('.am-dl');
+        if (!b) return;
+        const isCur = dlCur && dlCur.i === i && dlCur.k === k;
+        const inQ = queue.some(q => q.i === i && q.k === k);
+        b.classList.remove('am-danger');
+        if (row.classList.contains('am-done')) {
+          b.textContent = '已下载'; b.disabled = true; return;
+        }
+        b.disabled = false;
+        if (isCur) { b.textContent = '取消'; b.classList.add('am-danger'); }
+        else if (inQ) { b.textContent = '取消排队'; }
+        else { b.textContent = '下载'; }
+      });
+    }
+
+    async function pickSaveDir() {
+      setMsg('等你选保存目录…（对话框会盖在启动器上面）');
+      try {
+        const j = await post('/api/setup/pick-dir', { initial: dlDir || '', desc: '选模型保存目录' });
+        if (!j.ok) { setMsg(j.error || '打开对话框失败', 'warn'); return ''; }
+        if (!j.path) { setMsg('取消了。'); return ''; }
+        dlDir = j.path;
+        if ($('amDir')) $('amDir').value = dlDir;
+        await renderCat();
+        setMsg('之后的下载都存到 ' + dlDir);
+        return dlDir;
+      } catch (e) {
+        setMsg('选目录失败：' + e.message, 'warn');
+        return '';
+      }
+    }
+
+    function rowOf(i, k) {
+      return $('amCat').querySelector('.am-file[data-i="' + i + '"][data-k="' + k + '"]');
+    }
+
+    function paint(row, got, total, speed, note) {
+      if (!row) return;
+      const pct = total ? Math.min(100, got * 100 / total) : 0;
+      const bar = row.querySelector('.am-prog i');
+      const info = row.querySelector('.am-pinfo');
+      if (bar) bar.style.width = pct.toFixed(1) + '%';
+      if (info) {
+        info.textContent = (total ? pct.toFixed(1) + '% · ' : '') + fmtSize(got) +
+          (total ? ' / ' + fmtSize(total) : '') + (speed ? ' · ' + fmtSize(speed) + '/s' : '') +
+          (note ? ' · ' + note : '');
+      }
+    }
+
+    function onRowBtn(i, k, it) {
+      if (dlCur && dlCur.i === i && dlCur.k === k) { cancelOne(); return; }
+      const at = queue.findIndex(q => q.i === i && q.k === k);
+      if (at >= 0) {
+        queue.splice(at, 1);
+        updateBtns();
+        refreshHeader();
+        setMsg('已把 ' + it.name + ' 从队列里去掉。');
+        return;
+      }
+      enqueue([{ i, k, repo: catItems[i].repo, file: it.name, size: it.size }]);
+    }
+
+    async function enqueue(items) {
+      items.forEach(it => {
+        if (!queue.some(q => q.repo === it.repo && q.file === it.file)) queue.push(it);
+      });
+      if (!dlDir) {
+        const ok = await pickSaveDir();
+        if (!ok) { queue = []; return; }
+      }
+      setMsg('队列 ' + queue.length + ' 个文件，存在 ' + dlDir + '。');
+      updateBtns();
+      refreshHeader();
+      runQueue();
+    }
+
+    async function cancelOne() {
+      if (!dlJob) return;
+      setMsg('取消中…');
+      try { await post('/api/dl/cancel', { job: dlJob }); } catch (e) { setMsg('取消失败：' + e.message, 'warn'); }
+    }
+
+    async function cancelAll() {
+      if (!dlJob && !queue.length) return;
+      queue = [];
+      updateBtns();
+      if (!dlJob) { refreshHeader(); setMsg('队列已清空。'); return; }
+      setMsg('取消中…');
+      try { await post('/api/dl/cancel', { job: dlJob }); } catch (e) { setMsg('取消失败：' + e.message, 'warn'); }
+    }
+
+    async function runQueue() {
+      if (dlRunning) return;
+      dlRunning = true;
+      lastCancel = false;
+      try {
+        while (queue.length) {
+          const it = queue[0];
+          const row = rowOf(it.i, it.k);
+          setMsg('下载中 · ' + it.file + '（队列剩 ' + queue.length + ' 个）');
+          let j;
+          try {
+            j = await post('/api/dl', { repo: it.repo, file: it.file, size: it.size, dir: dlDir });
+          } catch (e) { setMsg('下载请求失败：' + e.message, 'warn'); break; }
+          if (!j.ok) { setMsg(j.error || '下载没起来', 'warn'); break; }
+          if (j.state === 'done') {
+            if (row) { paint(row, it.size, it.size, 0, '已在目录里'); row.classList.add('am-done'); }
+            queue.shift();
+            updateBtns();
+            continue;
+          }
+          dlJob = j.job;
+          dlCur = it;
+          updateBtns();
+          refreshHeader();
+          let stop = false;
+          for (;;) {
+            await new Promise(r => setTimeout(r, 700));
+            let s;
+            try { s = await asJson(await fetch('/api/dl?id=' + encodeURIComponent(j.job))); }
+            catch (e) { setMsg('读下载进度失败：' + e.message, 'warn'); stop = true; break; }
+            if (s.state === 'running') { paint(row, s.got, s.total, s.speed); continue; }
+            if (s.state === 'done') {
+              paint(row, s.total || s.got, s.total, 0, '完成');
+              if (row) row.classList.add('am-done');
+              setMsg('已保存：' + s.target, 'ok');
+              break;
+            }
+            if (s.state === 'cancelled') {
+              lastCancel = true;
+              paint(row, s.got, s.total, 0, '已取消');
+              setMsg('已取消 ' + it.file + '（已下的部分留在 .part 里，再点下载会接着下）。', 'warn');
+              stop = true;
+              break;
+            }
+            setMsg('下载失败：' + (s.error || '未知原因'), 'warn');
+            paint(row, s.got, s.total, 0, '失败');
+            stop = true;
+            break;
+          }
+          dlJob = null;
+          dlCur = null;
+          if (stop) { queue = []; break; }
+          queue.shift();
+          updateBtns();
+        }
+      } finally {
+        dlRunning = false;
+        dlCur = null;
+        dlJob = null;
+        updateBtns();
+        refreshHeader();
+      }
+      if (queue.length) setMsg('队列还剩 ' + queue.length + ' 个没下完，点对应文件的「下载」继续。', 'warn');
+      else if (!lastCancel && dlDir) setMsg('下完了，文件在 ' + dlDir + '。点上面的「扫描」就能把它们加进模型页。', 'ok');
+    }
+
+    $('amGet').onclick = toggleCat;
+    // 调试用：地址后加 #getmodel 直接展开模型目录
+    if (location.hash === '#getmodel') setTimeout(toggleCat, 300);
     $('amPick').onclick = pick;
     $('amScan').onclick = scan;
     $('amCancel').onclick = cancelScan;

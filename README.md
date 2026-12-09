@@ -19,6 +19,29 @@
 模型卡右上角有个 `×`：点一下变「确认删除」，4 秒内再点一次才真删——只删 `profiles\<id>.json`
 和 `data\tok\<id>` 里的 tokenizer 缓存，**不动你的模型文件**；正在运行的那个会拒绝删除，先停止。
 
+## 获取模型（内置下载器）
+
+模型页「扫描」右边是「获取模型」：点开后会去官方打包组织 `strata-engine` 拉模型目录
+（5 个仓库：Qwen4-35B-A3B、Inkling-2-Mini、Hy4-Flash、Inkling-2-Mini-DFlash2、Ling-3.2-Air），
+每个仓库列出能直接喂引擎的文件（`.strata` / `.part-aa` 分卷 / `.gguf` / `.safetensors` / tokenizer 那几个小文件），
+带体积、带「本机已有」标记。
+
+- **单个下**：点某一行右边的「下载」。**整包下**：点仓库标题右边的「整包下载」，把这个仓库的文件排成队列顺序下完。
+- **第一次下载会弹系统对话框让你选保存目录**（也可以随时点「换保存目录」）。默认落在包内 `models\`，
+  选过的目录会记进 `config.json` 的 `dl_dir`，并自动填进上面的目录框，下完点「扫描」就能直接加进模型页。
+- 下载走 `huggingface.co`，连不上自动换 `hf-mirror.com`（哪个通就用哪个，本次会话记住）；
+  也可以自己在 `config.json` 里写 `"hf_endpoint": "https://hf-mirror.com"` 固定站点。
+- 断点续传：中途取消/断网会留下 `.part`，同一个文件再点一次「下载」接着下；下完自动改成正式文件名。
+  进度条上有百分比、已下/总大小、速度。
+- **取消下载**：正在下的那一行按钮会变成红色的「取消」，点一下立刻停（约 0.1 秒断开连接，不用等超时）；
+  排队中的行显示「取消排队」；面板顶部还有「取消下载」一次清掉当前任务和整个队列。
+  取消后已下的 `.part` 保留，再点「下载」从断点续传。
+- 想加别的来源：`config.json` 里 `"catalog_repos": ["unsloth/Qwen4-35B-A3B-GGUF"]` 点名仓库，
+  或 `"catalog_authors": ["strata-engine", "某人"]` 换成别的组织。
+
+下载完的 `.strata` 单文件可以直接「扫描 → 添加」；分卷 `.part-aa/.part-ab` 和分片 gguf 要先按上文加工成
+`pack/` 或整包 `.strata` 再添加。
+
 添加时会按模型目录自己判家族：**Inkling-2-Mini 用包里的 `engine\shapes\inkling2` 专用引擎**（`--kv fp8`、
 `--vram-experts-gb 8.6 / --ram-experts-gb 0` 起手，参数页可改）；**Qwen4-35B-A3B 用包内 prepare 产物 +
 包里的 `engine\shapes\q4_lite`（见下文「Qwen4-35B-A3B」一节）**；其余走通用 `engine\strata.exe`。
