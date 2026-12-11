@@ -139,6 +139,7 @@ config.json      便携配置：模型根目录、expert profile 路径
 
 早期版本会往回收站里丢大量 WebView2 缓存文件，越积越多；新版本已修复 —— 缓存改由启动器直接删除（不进回收站），
 界面设置也存到固定目录，退出时还会把本包 `data\webview`、`data\temp` 下的回收站残留一并清掉，其它条目一概不碰。
+
 ## 维护
 
 原构建脚本 `build-portable.py` / `sync-web.py` 已移除，**包内文件就是唯一真源**：改 `launcher.py` 后用
