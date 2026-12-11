@@ -5,6 +5,11 @@ if not exist "python\pythonw.exe" (
   pause
   exit /b 1
 )
+if not exist "python\python.exe" (
+  echo python\python.exe is missing - the engine cannot start without it.
+  pause
+  exit /b 1
+)
 rem Writable dirs stay inside the package: nothing lands on C:
 set "WEBVIEW2_USER_DATA_FOLDER=%~dp0data\webview"
 set "TEMP=%~dp0data\temp"
