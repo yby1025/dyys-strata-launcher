@@ -29,6 +29,9 @@ from urllib.parse import urlparse, parse_qs, quote
 import urllib.parse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+# 解释器收尾阶段 __main__ 的全局会被清掉，派补扫助手要用的路径先抓在模块常量里
+_SELF = os.path.abspath(__file__)
+_PYEXE = sys.executable
 WEB = os.path.join(BASE, "web")
 PROFILES = os.path.join(BASE, "profiles")
 RUNTIME = os.path.join(BASE, "runtime")
@@ -46,8 +49,10 @@ def load_cfg():
 
 def save_cfg(cfg):
     try:
-        with open(CFG_PATH, "w", encoding="utf-8") as f:
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CFG_PATH)      # 原子替换：写一半被杀也留不下半个 config.json
     except OSError as exc:
         log("config.json write failed: %r" % (exc,))
 
@@ -427,12 +432,25 @@ def start_flow(cfg, cfg_path, check_update, port):
 
     out = open(RUN_LOG, "a", encoding="utf-8", errors="replace")
     try:
-        proc = subprocess.Popen(
-            [PYTHON, "-m", "serve.server", "--engine", "strata", "--config", cfg_path, "--port", str(port)],
-            cwd=cfg.get("cwd", ENGINE_HOST),
-            env=dict(os.environ, LOCALAPPDATA=os.path.join(BASE, "data", "appdata")),
-            stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            creationflags=NO_WINDOW | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(
+                [PYTHON, "-m", "serve.server", "--engine", "strata", "--config", cfg_path, "--port", str(port)],
+                cwd=cfg.get("cwd", ENGINE_HOST),
+                # 子进程管道输出必须按 UTF-8，否则中文 Windows 下是 GBK，而 /api/log 按 UTF-8 解 → 乱码
+                env=dict(os.environ, LOCALAPPDATA=os.path.join(BASE, "data", "appdata"),
+                         PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
+                stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                creationflags=NO_WINDOW | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        except Exception as exc:
+            # daemon 线程里抛异常只会静默死掉，state 会永远卡在 starting/updating
+            with S.lock:
+                S.state = "idle"
+                S.message = "启动失败：%s" % exc
+                S.pid = None
+                S.proc = None
+                S.started_at = None
+            log("server spawn failed: %r" % (exc,))
+            return
     finally:
         out.close()   # 子进程已拿到句柄副本；父进程这份不关，每次启动泄漏一个
 
@@ -854,73 +872,93 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/start":
             req = self.body()
+            # 先在锁里占坑再往下做校验：两个请求同时进来时只有一个能继续，否则会拉起两个引擎。
             with S.lock:
                 st = S.state
-            if st != "idle":
-                # Switching from one model to another: close the running one first instead
-                # of refusing, otherwise "启动" on a preset fails whenever anything else runs.
-                if st not in ("running", "starting"):
-                    return self.send_json({"ok": False, "error": "正在切换状态，稍等一下"}, 409)
-                log("---- switching model: stopping the running one first ----")
-                do_stop()
-                for _ in range(120):
-                    with S.lock:
-                        if S.state == "idle":
-                            break
-                    time.sleep(0.5)
-                else:
-                    return self.send_json({"ok": False, "error": "旧模型没能停掉"}, 500)
-            pid_ = req.get("profile_id")
-            profile = next((x for x in load_profiles() if x.get("id") == pid_), None)
-            if not profile:
-                return self.send_json({"ok": False, "error": "未知模型配置"}, 400)
+                claimed = st == "idle"
+                if claimed:
+                    S.state = "starting"
+                    S.message = "准备启动"
+            done = False
             try:
-                gpus = [int(g) for g in (req.get("gpus") or profile.get("gpu_default") or [])]
-                port = int(req.get("port") or profile["template"].get("port") or 8080)
-            except (TypeError, ValueError):
-                return self.send_json({"ok": False, "error": "显卡序号或端口不对"}, 400)
-            if not gpus:
-                return self.send_json({"ok": False, "error": "至少选一张显卡"}, 400)
-            if port_busy(port):
-                # 端口上已有服务：先验明正身（/health 自报模型名 == 这份档案），
-                # 是同一模型才接管；不是就拒绝，绝不把别的模型贴成本档案。
-                if http_ok(port):
-                    want = (profile.get("template") or {}).get("model_name") or profile["id"]
-                    live = health_model(port)
-                    if live != want:
-                        return self.send_json({"ok": False, "error": "端口 %d 上跑的是另一个模型（%s），不是 %s；先停掉它或换个端口" % (port, live or "身份不明", want)}, 409)
-                    lpid = listening_pid(port)
+                if not claimed:
+                    # Switching from one model to another: close the running one first instead
+                    # of refusing, otherwise "启动" on a preset fails whenever anything else runs.
+                    if st not in ("running", "starting"):
+                        return self.send_json({"ok": False, "error": "正在切换状态，稍等一下"}, 409)
+                    log("---- switching model: stopping the running one first ----")
+                    do_stop()
+                    for _ in range(120):
+                        with S.lock:
+                            if S.state == "idle":
+                                break
+                        time.sleep(0.5)
+                    else:
+                        return self.send_json({"ok": False, "error": "旧模型没能停掉"}, 500)
+                    with S.lock:                 # 停完重新占坑，别让中间的 idle 被别人抢走
+                        if S.state != "idle":
+                            return self.send_json({"ok": False, "error": "别的请求正在启动，稍等一下"}, 409)
+                        S.state = "starting"
+                        S.message = "准备启动"
+                pid_ = req.get("profile_id")
+                profile = next((x for x in load_profiles() if x.get("id") == pid_), None)
+                if not profile:
+                    return self.send_json({"ok": False, "error": "未知模型配置"}, 400)
+                try:
+                    gpus = [int(g) for g in (req.get("gpus") or profile.get("gpu_default") or [])]
+                    port = int(req.get("port") or profile["template"].get("port") or 8080)
+                except (TypeError, ValueError):
+                    return self.send_json({"ok": False, "error": "显卡序号或端口不对"}, 400)
+                if not gpus:
+                    return self.send_json({"ok": False, "error": "至少选一张显卡"}, 400)
+                if port_busy(port):
+                    # 端口上已有服务：先验明正身（/health 自报模型名 == 这份档案），
+                    # 是同一模型才接管；不是就拒绝，绝不把别的模型贴成本档案。
+                    if http_ok(port):
+                        want = (profile.get("template") or {}).get("model_name") or profile["id"]
+                        live = health_model(port)
+                        if live != want:
+                            return self.send_json({"ok": False, "error": "端口 %d 上跑的是另一个模型（%s），不是 %s；先停掉它或换个端口" % (port, live or "身份不明", want)}, 409)
+                        lpid = listening_pid(port)
+                        with S.lock:
+                            S.state = "running"
+                            S.port = port
+                            S.pid = lpid
+                            S.profile_id = profile["id"]
+                            S.model_name = "%s %s" % (profile["name"], profile.get("quant", ""))
+                            S.started_at = time.time()
+                            S.message = "运行中"
+                        log("port %d already serving %s (pid %s) - adopted"
+                            % (port, profile["id"], lpid))
+                        done = True
+                        return self.send_json({"ok": True, "port": port, "adopted": True})
+                    return self.send_json({"ok": False, "error": "端口 %d 已被别的程序占用" % port}, 409)
+
+                cfg = build_config(profile, gpus, req.get("knobs") or {},
+                                   req.get("layer_split"), port)
+                cfg_path = os.path.join(RUNTIME, "config-%s.json" % profile["id"])
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=1)
+
+                with open(RUN_LOG, "w", encoding="utf-8") as f:
+                    f.write("")
+                with S.lock:
+                    S.log_offset = 0
+                    S.profile_id = profile["id"]
+                    S.model_name = "%s %s" % (profile["name"], profile.get("quant", ""))
+                    S.port = port
+                    S.state = "updating"
+                    S.message = "准备启动"
+                threading.Thread(target=start_flow, daemon=True,
+                                 args=(cfg, cfg_path, bool(req.get("check_update")), port)).start()
+                done = True
+                return self.send_json({"ok": True, "port": port, "config": cfg_path})
+            finally:
+                if not done:                 # 中途任何早退都把占坑退回去
                     with S.lock:
-                        S.state = "running"
-                        S.port = port
-                        S.pid = lpid
-                        S.profile_id = profile["id"]
-                        S.model_name = "%s %s" % (profile["name"], profile.get("quant", ""))
-                        S.started_at = time.time()
-                        S.message = "运行中"
-                    log("port %d already serving %s (pid %s) - adopted"
-                        % (port, profile["id"], lpid))
-                    return self.send_json({"ok": True, "port": port, "adopted": True})
-                return self.send_json({"ok": False, "error": "端口 %d 已被别的程序占用" % port}, 409)
-
-            cfg = build_config(profile, gpus, req.get("knobs") or {},
-                               req.get("layer_split"), port)
-            cfg_path = os.path.join(RUNTIME, "config-%s.json" % profile["id"])
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=1)
-
-            with open(RUN_LOG, "w", encoding="utf-8") as f:
-                f.write("")
-            with S.lock:
-                S.log_offset = 0
-                S.profile_id = profile["id"]
-                S.model_name = "%s %s" % (profile["name"], profile.get("quant", ""))
-                S.port = port
-                S.state = "updating"
-                S.message = "准备启动"
-            threading.Thread(target=start_flow, daemon=True,
-                             args=(cfg, cfg_path, bool(req.get("check_update")), port)).start()
-            return self.send_json({"ok": True, "port": port, "config": cfg_path})
+                        if S.state in ("starting", "updating") and S.pid is None:
+                            S.state = "idle"
+                            S.message = "未运行"
         if p == "/api/presets":
             req = self.body()
             action = (req.get("action") or "save").lower()
@@ -1006,8 +1044,20 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=do_stop, daemon=True).start()
             return self.send_json({"ok": True})
         if p == "/api/clear-log":
-            with open(RUN_LOG, "w", encoding="utf-8"):
-                pass
+            with S.lock:
+                running = S.state != "idle"
+                if running:
+                    # 子进程还握着写句柄：在位截断后它仍按旧偏移写，文件中部会留一片 NUL。
+                    # 运行中只把读取游标推到末尾（等于清屏），文件本身不动。
+                    S.log_offset = os.path.getsize(RUN_LOG) if os.path.isfile(RUN_LOG) else 0
+            if running:
+                return self.send_json({"ok": True,
+                                       "note": "模型在运行：已清屏，日志文件仍在追加（没有截断，避免写坏）"})
+            try:
+                with open(RUN_LOG, "w", encoding="utf-8") as f:
+                    f.truncate(0)
+            except OSError as exc:
+                return self.send_json({"ok": False, "error": "清空日志失败：%s" % exc}, 500)
             with S.lock:
                 S.log_offset = 0
             return self.send_json({"ok": True})
@@ -1926,7 +1976,17 @@ def _fetch_into(url, part, job):
     if got:
         headers["Range"] = "bytes=%d-" % got
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as r:
+    try:
+        r = urllib.request.urlopen(req, timeout=30)
+    except Exception as exc:
+        # 416 = .part 已经比服务器上的文件还长（上次 rename 前被杀）。当它下完了，
+        # 交给上层 os.replace，不然会一直"下载失败"、只能手删 .part。
+        if got and getattr(exc, "code", None) == 416:
+            job["got"] = got
+            log("dl: %s 416 - .part 已是全量，按完成处理" % os.path.basename(part))
+            return
+        raise
+    with r:
         job["resp"] = r          # 取消时从别的线程 close() 打断阻塞的 read
         status = getattr(r, "status", None) or r.getcode() or 200
         mode = "wb"
@@ -2063,8 +2123,10 @@ def pick_dir(initial=None, desc=None):
         try:
             import webview
             try:
+                # 这一版 pywebview 的 create_file_dialog 没有 dialog_title 参数（传了必抛
+                # TypeError 再走回退），所以干脆不传，标题交给后面的 PowerShell 回退。
                 res = win.create_file_dialog(webview.FOLDER_DIALOG, directory=initial,
-                                             allow_multiple=False, dialog_title=desc or "选择目录")
+                                             allow_multiple=False)
             except TypeError:
                 res = win.create_file_dialog(webview.FOLDER_DIALOG, directory=initial, allow_multiple=False)
             if res is None:
@@ -2922,6 +2984,7 @@ def purge_recycled(prefixes, tag="exit"):
         return 0
     want = [os.path.abspath(p).lower().rstrip("\\") + "\\" for p in prefixes]
     gone = 0
+    denied = 0
     for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
         binroot = "%s:\\$Recycle.Bin" % letter
         try:
@@ -2945,15 +3008,38 @@ def purge_recycled(prefixes, tag="exit"):
                     continue
                 if "\\local storage\\" in orig:
                     continue        # 设置数据库的条目不清
-                gone += 1 if _rm(os.path.join(folder, "$R" + n[2:])) else 0
+                ok = _rm(os.path.join(folder, "$R" + n[2:]))
+                gone += 1 if ok else 0
+                denied += 0 if ok else 1          # 被拒的记个数，便于事后判断到底清没清
                 _rm(meta)
-    if gone:
-        log("recycle bin purged (%s): %d webview leftovers" % (tag, gone))
+    if gone or denied:
+        log("recycle bin purged (%s): %d removed, %d denied" % (tag, gone, denied))
     return gone
 
 
+def purge_later(delay=20.0):
+    """独立小助手：等 WebView2 子进程把自己那批缓存删完（它走 Shell 删除，会落到回收站）再补扫一遍。"""
+    log("late purge start (+%ds)" % int(delay))
+    time.sleep(delay)
+    n = purge_recycled([WEBVIEW_ROOT, _DATA_TEMP], "exit+%ds" % int(delay))
+    log("late purge done: %d purged" % n)
+
+
+def spawn_purge_helper(delay=20.0):
+    """派出脱离本进程的 pythow 小助手；本进程可以马上退，不必为了多等 20 秒拖着端口。"""
+    try:
+        flags = 0x00000008 | 0x08000000          # DETACHED_PROCESS | CREATE_NO_WINDOW
+        subprocess.Popen([_PYEXE, _SELF, "--purge-later", str(delay)],
+                         cwd=BASE, creationflags=flags, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log("purge helper scheduled (+%.0fs)" % delay)
+    except Exception as exc:
+        log("purge helper failed: %r" % (exc,))
+
+
 def cleanup_on_exit():
-    """收窗后 webview 子进程还会再抖一两秒，等它收干净再扫，扫两遍。"""
+    """收窗后 webview 子进程还会再抖一两秒，等它收干净先扫两遍；末尾再派个 20 秒后的补扫。"""
+    spawn_purge_helper(20.0)
     for delay in (1.0, 2.5):
         time.sleep(delay)
         sweep_webview_cache("exit")
@@ -2961,6 +3047,12 @@ def cleanup_on_exit():
 
 
 def main():
+    if "--purge-later" in sys.argv:                 # 关窗 20 秒后的补扫，独立进程跑完就退
+        try:
+            purge_later(float(sys.argv[sys.argv.index("--purge-later") + 1]))
+        except Exception as exc:
+            log("late purge failed: %r" % (exc,))
+        return
     # 上一轮启动器若被外杀（任务管理器/重启脚本），它派生的更新子进程会孤儿持锁，
     # 这里先清扫；正常退出时 atexit 再清一次自己派生的。
     sweep_upd_children("startup")
