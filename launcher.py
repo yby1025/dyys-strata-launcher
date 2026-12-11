@@ -2666,6 +2666,14 @@ def desktop():
     # 必须在 server/adopt_running 等慢初始化之前 spawn，否则徽章会迟到数秒；
     # 端口已被占用说明是重复启动，不 spawn。
     busy = port_busy(PORT)
+    if busy and not _focus_existing():
+        # 占着端口却找不到窗口：通常是上一个实例还在 atexit 清扫（缓存+回收站，可达十几秒）。
+        # 等它让出端口再正常启动，别开一个指向垂死服务的浏览器页然后自己退出。
+        for _ in range(40):
+            time.sleep(0.5)
+            if not port_busy(PORT):
+                break
+        busy = port_busy(PORT)
     if not busy:
         try:
             subprocess.Popen([sys.executable, os.path.join(BASE, "splash.py")],
@@ -2729,7 +2737,7 @@ def desktop():
                      args=("东岳游隼-Strata-快速启动器", os.path.join(BASE, "icon.ico"))).start()
     # 接管"已在运行"的服务放后台：netstat+health 探测不阻塞建窗，状态异步补上
     threading.Thread(target=adopt_running, daemon=True).start()
-    webview.start(debug=False)
+    webview.start(debug=False, private_mode=False, storage_path=WEBVIEW_ROOT)
 
 
 def browser():
@@ -2858,6 +2866,9 @@ def sweep_webview_cache(tag="startup"):
     cutoff = time.time() - 180        # 放过刚写出来的，免得跟正在跑的 webview 抢文件
     gone = 0
     for dirpath, dirnames, filenames in os.walk(root):
+        # Local Storage 是界面设置的持久化数据库（leveldb 的 *.log 是数据库日志，不是缓存垃圾），整棵跳过
+        if "Local Storage" in dirnames:
+            dirnames.remove("Local Storage")
         for d in list(dirnames):
             full = os.path.join(dirpath, d)
             if d in _LOOSE_CACHE_DIRS:
@@ -2932,6 +2943,8 @@ def purge_recycled(prefixes, tag="exit"):
                 orig = _recycle_original(meta).lower()
                 if not orig or not any(orig.startswith(w) for w in want):
                     continue
+                if "\\local storage\\" in orig:
+                    continue        # 设置数据库的条目不清
                 gone += 1 if _rm(os.path.join(folder, "$R" + n[2:])) else 0
                 _rm(meta)
     if gone:

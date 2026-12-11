@@ -82,6 +82,40 @@ function portOf(id) {
   return store.get('strata.port.' + id, (p && p.port) || 8080);
 }
 
+/* ---------------- 输入校验 ---------------- */
+function setFieldValidity(input, err) {
+  input.classList.toggle('bad', !!err);
+  let m = input.parentElement.querySelector('.valid-msg');
+  if (!m) {
+    m = document.createElement('span');
+    m.className = 'valid-msg';
+    input.parentElement.appendChild(m);
+  }
+  m.textContent = err || '';
+  m.style.display = err ? '' : 'none';
+}
+function splitError(gpus, text) {
+  if (gpus.length <= 1) return '';         // 单卡不传 --layer-split，字段不生效，不做要求
+  const s = (text || '').trim();
+  if (!s) return '';                       // 留空 = auto
+  if (s.toLowerCase() === 'auto') return s === 'auto' ? '' : 'auto 请用小写';
+  const parts = s.split(',').map(x => x.trim());
+  if (parts.some(x => !/^\d+$/.test(x)))
+    return '切分点须为英文逗号分隔的非负整数，例如 12,24';
+  const nums = parts.map(Number);
+  if (nums.some((n, i) => i > 0 && n <= nums[i - 1]))
+    return '切分点须严格递增（后续每张卡的起始层号）';
+  if (parts.length !== gpus.length - 1)
+    return '切分点个数 = 卡数 - 1：当前 ' + gpus.length + ' 张卡，应填 ' + (gpus.length - 1) + ' 个数';
+  return '';
+}
+function validateSplit() {
+  const input = $('#layerSplit');
+  const err = splitError(gpusOf(selected), input.value);
+  setFieldValidity(input, err);
+  return err;
+}
+
 /* ---------------- bootstrap ---------------- */
 async function boot() {
   bindUI();
@@ -299,7 +333,8 @@ function renderGpus() {
 
   const p = currentProfile();
   $('#layerSplit').value = store.get('strata.split.' + selected, (p && p.layer_split_default) || 'auto');
-  $('#layerSplit').oninput = e => { store.set('strata.split.' + selected, e.target.value); renderPresets(); };
+  $('#layerSplit').oninput = e => { store.set('strata.split.' + selected, e.target.value); validateSplit(); renderPresets(); };
+  validateSplit();
 }
 
 function renderGpuMeters(gpus) {
@@ -353,9 +388,9 @@ function renderParams() {
         const val = (k.kind === 'int') ? parseInt(input.value, 10)
                   : (k.kind === 'float') ? parseFloat(input.value)
                   : input.value;
-        setKnob(p.id, k.key, isNaN(val) ? null : val); renderPresets();
+        setKnob(p.id, k.key, (k.kind === 'int' || k.kind === 'float') && isNaN(val) ? null : val); renderPresets();
       };
-      // 形如「专家缓存按层分槽 (--expert-cache-per-layer)」的标签：括起来的引擎参数单独一行，
+      // 形如「MTP 投机层数 (--spec)」的标签：括起来的引擎参数单独一行，
       // 不跟中文名挤在一起折行
       const lm = /^(.*?)\s*\((--[\w-]+)\)\s*$/.exec(k.label || "");
       const title = document.createElement('span');
@@ -543,6 +578,10 @@ function renderPresets() {
         <button class="mini" data-apply="${esc(pr.id)}"${on ? ' disabled' : ''}>${on ? '已应用' : '应用'}</button>
         <button class="mini" data-del="${esc(pr.id)}">删除</button>
       </div>`;
+    el.onclick = (ev) => {
+      if (ev.target.closest('button')) return;   // 启动/应用/删除按钮各自的动作优先
+      applyPreset(pr);                           // 点卡片=应用该预设：高亮与"当前"徽标随之生效
+    };
     wrap.appendChild(el);
   });
 
@@ -589,6 +628,8 @@ async function savePreset() {
   if (!p) return;
   const name = ($('#presetName').value || '').trim();
   if (!name) { alert('先给预设起个名字'); return; }
+  const splitErr = validateSplit();
+  if (splitErr) { alert('层间切分：' + splitErr); return; }
   const knobs = {};
   (p.knobs || []).forEach(k => {
     const saved = knobsOf(p.id);
@@ -613,6 +654,8 @@ async function savePreset() {
 async function startModel() {
   const p = currentProfile();
   if (!p) return;
+  const splitErr = validateSplit();
+  if (splitErr) { alert('层间切分：' + splitErr); return; }
   const knobs = {};
   (p.knobs || []).forEach(k => {
     const saved = knobsOf(p.id);

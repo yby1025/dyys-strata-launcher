@@ -429,6 +429,13 @@ html[data-theme="light"] .field .flagline { color: #7c8b9a; }
 
 
 
+/* 输入校验：非法格式红框 + 行内提示 */
+.field input.bad, .field input.bad:focus { border-color: #d05a4e; }
+.valid-msg { display: block; color: #d05a4e; margin: 2px 0 0; font-size: 12px; }
+html[data-theme="light"] .field input.bad,
+html[data-theme="light"] .field input.bad:focus { border-color: #c0392b; }
+html[data-theme="light"] .valid-msg { color: #c0392b; }
+
 /* ---------- presets ---------- */
 .pc-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .pc-actions .mini { flex: 0 0 auto; }
