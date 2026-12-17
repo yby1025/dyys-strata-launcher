@@ -1156,6 +1156,37 @@ def ui_get_theme():
         return "dark"
 
 
+def _force_show(hwnd):
+    """把主窗真的显示出来，并推到前台。
+
+    若启动器被以 SW_HIDE 拉起（例如 VBS 里 `sh.Run ..., 0, False`，或快捷方式设了“隐藏/最小化”），
+    WinForms 的 `Form.Show()` 只把 Visible 属性置 True，并不强制走 ShowWindow —— 窗口在 Win32 层
+    一直是隐藏的：用户看到的是第一次双击只剩一个 splash 徽章、找不到窗口；第二次双击时端口已被
+    第一次的 daemon 线程占住，走 `_focus_existing()` 的 FindWindowW + ShowWindow(9)，窗口才露出来。
+    这里补一刀：ShowWindow(SW_SHOW) 把 SW_HIDE 的初始状态顶掉，再 SetForegroundWindow；
+    前台被系统拒绝时退化成一次 topmost 闪现。
+    """
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        SW_SHOW, SW_RESTORE = 5, 9
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            u.ShowWindow(hwnd, SW_SHOW)
+        if u.SetForegroundWindow(hwnd):
+            return
+        # 前台锁：新进程不在前台时 SetForegroundWindow 会被拒，用 TOPMOST 抢一下再恢复。
+        HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+        SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+        u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                       SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+        u.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                       SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+        u.SetForegroundWindow(hwnd)
+    except Exception as exc:                                     # noqa: BLE001
+        log("force show failed: %r" % (exc,))
+
 def _decorate_window(title, icon_path):
     """Dark title bar, our icon, and a native resize so the WebView2 surface matches the frame."""
     import ctypes
@@ -1190,6 +1221,7 @@ def _decorate_window(title, icon_path):
                     u.SendMessageW(hwnd, 0x0080, 0, hicon)   # ICON_SMALL
             except Exception:
                 pass
+            _force_show(hwnd)
             return
         time.sleep(0.1)
 
@@ -2721,6 +2753,11 @@ def desktop():
     aware = _set_dpi_aware()
 
     import webview
+
+    # 允许页面触发下载（聊天面板左下角的「保存为 Markdown」等）。
+    # pywebview 默认 ALLOW_DOWNLOADS=False，edgechromium 后端在 on_download_starting 里
+    # 直接 args.Cancel=True，界面上就是「点了没反应」。开成 True 才弹「另存为」对话框。
+    webview.settings["ALLOW_DOWNLOADS"] = True
 
     log("dpi awareness: %s" % aware)
 
