@@ -2628,9 +2628,10 @@ def make_profile(req):
              "flag": "--expert-cache", "kind": "text", "value": "auto"},
             {"group": "显存与内存", "key": "vram_reserve_mib", "label": "显存预留 (MiB)",
              "flag": "--vram-reserve-mib", "kind": "int", "value": 512},
-            {"group": "预处理", "key": "chunk", "label": "预填块大小 (--chunk)", "flag": "--chunk",
-             "kind": "int", "value": 2048, "presets": [512, 1024, 2048, 3072],
-             "hint": "Inkling 只认 --chunk；自动值 512 实测慢 20%，2048 最快"},
+            {"group": "预处理", "key": "prefill", "label": "预填块大小 (--prefill)",
+             "flag": "--prefill", "kind": "int", "value": 4096,
+             "presets": [1024, 2048, 4096, 8192],
+             "hint": "非 Inkling 家族只认 --prefill；auto 按专家缓存能借的显存取最大块"},
         ]),
         "template": dict({
             "exe": exe,
@@ -2721,6 +2722,7 @@ def desktop():
     aware = _set_dpi_aware()
 
     import webview
+    _patch_webview_cache_flags()
 
     log("dpi awareness: %s" % aware)
 
@@ -2897,6 +2899,36 @@ _LOOSE_CACHE_DIRS = ("Code Cache", "GPUCache", "ShaderCache", "GrShaderCache",
 _GUID_DIR_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+# Chromium 缓存封顶：面板只加载 127.0.0.1 的本地页面，网络缓存留 32MB 足够，
+# 压住 Default\Cache 的无限膨胀；媒体缓存同理给 8MB。
+CACHE_FLAGS = "--disk-cache-size=33554432 --media-cache-size=8388608"
+
+
+def _patch_webview_cache_flags():
+    """pywebview 把 AdditionalBrowserArguments 写死、没有透传口；给 EdgeChrome 的
+    初始化打补丁追加封顶参数。只影响本包内嵌的 runtime，不动 site-packages 文件。"""
+    try:
+        from webview.platforms import edgechromium as ec
+    except Exception:
+        return
+    if getattr(ec.EdgeChrome, "_dyys_patched", False):
+        return
+    orig_init = ec.EdgeChrome.__init__
+
+    def patched_init(self, form, window, cache_dir):
+        orig_init(self, form, window, cache_dir)
+        try:
+            props = self.webview.CreationProperties
+            props.AdditionalBrowserArguments = (
+                (props.AdditionalBrowserArguments or "") + " " + CACHE_FLAGS).strip()
+        except Exception as exc:
+            log("webview cache flag patch failed: %r" % (exc,))
+
+    ec.EdgeChrome.__init__ = patched_init
+    ec.EdgeChrome._dyys_patched = True
+    log("webview cache flags on: %s" % CACHE_FLAGS)
+
+
 def _lp(path):
     """长路径前缀：EBWebView 里的路径很容易撑破 260。"""
     if os.name != "nt":
@@ -2955,6 +2987,26 @@ def sweep_webview_cache(tag="startup"):
             gone += 1 if _rm(full) else 0
     if gone:
         log("webview cache swept (%s): %d items" % (tag, gone))
+    return gone
+
+
+def sweep_data_temp(tag="exit"):
+    """清掉 data\\temp 里引擎/vision 子进程留下的临时文件（子进程的 TEMP/TMP 被重定向到这里）。
+    只动 180 秒前就闲置的，正在跑的任务的临时文件不抢；永久删除，不进回收站。"""
+    if not os.path.isdir(_DATA_TEMP):
+        return 0
+    cutoff = time.time() - 180
+    gone = 0
+    for name in os.listdir(_DATA_TEMP):
+        full = os.path.join(_DATA_TEMP, name)
+        try:
+            if os.path.getmtime(_lp(full)) > cutoff:
+                continue
+        except OSError:
+            continue
+        gone += 1 if _rm(full) else 0
+    if gone:
+        log("data temp swept (%s): %d items" % (tag, gone))
     return gone
 
 
@@ -3021,6 +3073,7 @@ def purge_later(delay=20.0):
     """独立小助手：等 WebView2 子进程把自己那批缓存删完（它走 Shell 删除，会落到回收站）再补扫一遍。"""
     log("late purge start (+%ds)" % int(delay))
     time.sleep(delay)
+    sweep_data_temp("exit+%ds" % int(delay))
     n = purge_recycled([WEBVIEW_ROOT, _DATA_TEMP], "exit+%ds" % int(delay))
     log("late purge done: %d purged" % n)
 
@@ -3043,6 +3096,7 @@ def cleanup_on_exit():
     for delay in (1.0, 2.5):
         time.sleep(delay)
         sweep_webview_cache("exit")
+        sweep_data_temp("exit")
         purge_recycled([WEBVIEW_ROOT, _DATA_TEMP], "exit")
 
 
